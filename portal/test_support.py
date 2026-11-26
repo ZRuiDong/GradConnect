@@ -1,10 +1,14 @@
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
 from django.urls import reverse
 from types import SimpleNamespace
 from urllib.parse import unquote
 from xml.etree import ElementTree as ET
 from .forms import ConversationForm, FAQForm
-from .models import Conversation, FAQ, InquiryCategory, Message, User
+from .models import Audit, Conversation, FAQ, InquiryCategory, Message, MessageAttachment, User
 from .watermarks import support_watermark
 
 
@@ -64,6 +68,27 @@ class SupportTests(TestCase):
         for params in [{"category": "invalid"}, {"status": "invalid"}, {"q": "a" * 201}]:
             self.assertEqual(len(self.client.get(reverse("faq_list"), params).context["page_obj"]), 0)
 
+    def test_faq_management_tabs_and_deleting_only_withdrawn_answers(self):
+        listing = reverse("faq_list")
+        detail = reverse("faq_detail", args=[self.faq.pk])
+        delete = reverse("faq_action", args=[self.faq.pk, "delete"])
+        self.assertNotContains(self.client.get(listing), "官方问答发布状态")
+        self.assertEqual(self.client.post(delete).status_code, 403)
+        self.client.force_login(self.admin)
+        page = self.client.get(listing)
+        self.assertEqual(list(page.context["page_obj"]), [self.faq])
+        self.assertEqual([tab["label"] for tab in page.context["status_tabs"]], ["已发布", "草稿", "已撤回"])
+        self.assertNotContains(page, delete)
+        self.assertEqual(self.client.post(delete).status_code, 404)
+        self.client.post(reverse("faq_action", args=[self.faq.pk, "withdraw"]))
+        self.assertFalse(list(self.client.get(listing).context["page_obj"]))
+        self.assertContains(self.client.get(listing, {"status": "withdrawn"}), delete)
+        self.assertContains(self.client.get(detail), 'data-confirm="删除后，本条官方问答将无法恢复。确认删除？"')
+        self.assertEqual(self.client.get(delete).status_code, 405)
+        self.assertRedirects(self.client.post(delete), listing + "?status=withdrawn")
+        self.assertEqual(self.client.get(detail).status_code, 404)
+        self.assertTrue(Audit.objects.filter(action="删除已撤回问答", target=f"portal.FAQ:{self.faq.pk}").exists())
+
     def test_category_links_and_pagination_keep_other_filters(self):
         self.client.force_login(self.admin)
         for index in range(14):
@@ -83,6 +108,87 @@ class SupportTests(TestCase):
         self.assertEqual(response.status_code, 302)
         item = Conversation.objects.get(subject="新问题")
         self.assertEqual((item.category, item.student_id), ("party", self.student.pk))
+
+    def test_consultation_marks_only_the_current_viewers_messages_as_their_own(self):
+        colleague = User.objects.create(username="support-colleague", full_name="另一名管理员", is_staff=True)
+        Message.objects.create(conversation=self.thread, author=self.admin, body="管理员回复")
+        Message.objects.create(conversation=self.thread, author=colleague, body="另一名管理员补充")
+        url = reverse("consultation_detail", args=[self.thread.pk])
+        page = self.client.get(url)
+        self.assertContains(page, 'class="message student-message message-self"', count=1)
+        self.assertContains(page, 'class="message staff-message"', count=2)
+        for admin in (self.admin, colleague):
+            with self.subTest(admin=admin.username):
+                self.client.force_login(admin)
+                page = self.client.get(url)
+                self.assertContains(page, 'class="message staff-message message-self"', count=1)
+                self.assertContains(page, 'class="message staff-message"', count=1)
+                self.assertContains(page, 'class="message student-message"', count=1)
+
+    def test_consultation_files_remain_private_for_questions_replies_and_follow_ups(self):
+        with tempfile.TemporaryDirectory() as folder, override_settings(MEDIA_ROOT=folder):
+            image = (Path(__file__).parent / "fixtures/qa_assets/sample.png").read_bytes()
+            response = self.client.post(reverse("consultation_create"), {
+                "subject": "含附件的咨询", "category": "daily", "body": "附上材料",
+                "attachments": [SimpleUploadedFile("示例.png", image), SimpleUploadedFile("材料.pdf", b"%PDF-1.4 test")],
+            })
+            item = Conversation.objects.get(subject="含附件的咨询")
+            detail = reverse("consultation_detail", args=[item.pk])
+            self.assertRedirects(response, detail)
+            photo, pdf = item.messages.get().attachments.all()
+            photo_url = reverse("consultation_file", args=[item.pk, photo.pk])
+            pdf_url = reverse("consultation_file", args=[item.pk, pdf.pk])
+            self.assertContains(self.client.get(detail), f'src="{photo_url}"')
+            self.assertContains(self.client.get(detail), f'{pdf_url}?download=1')
+            response = self.client.get(photo_url)
+            self.assertEqual(response["Content-Type"], "image/png")
+            self.assertEqual(b"".join(response.streaming_content), image)
+            response.close()
+            foreign_thread = Conversation.objects.create(student=self.other, subject="另一咨询")
+            self.assertEqual(self.client.get(reverse("consultation_file", args=[self.thread.pk, photo.pk])).status_code, 404)
+            self.client.force_login(self.other)
+            self.assertEqual(self.client.get(photo_url).status_code, 404)
+            self.assertEqual(self.client.get(reverse("consultation_file", args=[foreign_thread.pk, photo.pk])).status_code, 404)
+            self.client.logout()
+            self.assertEqual(self.client.get(photo_url).status_code, 302)
+
+            self.client.force_login(self.admin)
+            self.assertRedirects(self.client.post(detail, {"body": "可以参考随附文件",
+                "attachments": SimpleUploadedFile("答复.html", b"<p>answer</p>")}), detail)
+            attachment = item.messages.filter(author=self.admin).get().attachments.get()
+            url = reverse("consultation_file", args=[item.pk, attachment.pk])
+            curation = self.client.get(reverse("faq_create"), {"source": item.pk})
+            self.assertContains(curation, "可以参考随附文件")
+            self.assertNotContains(curation, "答复.html")
+            self.client.force_login(self.student)
+            self.assertContains(self.client.get(detail), "答复.html")
+            response = self.client.get(url)
+            self.assertEqual(response["Content-Type"], "application/octet-stream")
+            self.assertTrue(response["Content-Disposition"].startswith("attachment;"))
+            self.assertEqual(response["Cache-Control"], "private, no-store")
+            response.close()
+            with self.settings(USE_X_ACCEL_REDIRECT=True):
+                response = self.client.get(url)
+                self.assertTrue(response["X-Accel-Redirect"].startswith("/_protected/messageattachment/"))
+            self.assertRedirects(self.client.post(detail, {"body": "追问材料",
+                "attachments": SimpleUploadedFile("补充说明.txt", b"question")}), detail)
+            item.refresh_from_db()
+            self.assertTrue(item.awaiting_reply)
+            self.assertEqual(item.messages.last().attachments.get().original_name, "补充说明.txt")
+
+    def test_invalid_or_failed_consultation_upload_does_not_leave_message_files(self):
+        detail = reverse("consultation_detail", args=[self.thread.pk])
+        with tempfile.TemporaryDirectory() as folder, override_settings(MEDIA_ROOT=folder):
+            invalid = self.client.post(detail, {"body": "含有无效图片",
+                "attachments": SimpleUploadedFile("bad.png", b"<html>not an image</html>")})
+            self.assertIn("attachments", invalid.context["form"].errors)
+            with patch("portal.inbox.deliver", side_effect=RuntimeError("test rollback")):
+                with self.assertRaises(RuntimeError):
+                    self.client.post(detail, {"body": "通知失败",
+                        "attachments": SimpleUploadedFile("test.txt", b"document")})
+            self.assertEqual(self.thread.messages.count(), 1)
+            self.assertFalse(MessageAttachment.objects.exists())
+            self.assertFalse(any(file.is_file() for file in Path(folder).rglob("*")))
 
     def test_consultation_keyword_message_category_waiting_filter_and_deduplication(self):
         Message.objects.create(conversation=self.thread, author=self.admin, body="独特关键词")
@@ -157,7 +263,9 @@ class SupportTests(TestCase):
         return ''.join(root.itertext())
 
     def test_consultation_guidance_links_on_list_create_and_invalid_submission(self):
+        pinned = "我们将定期回复，请同学们耐心等候，感谢理解！急难问题请直接到新珈楼A301-D1/D3工位找辅导员当面咨询！"
         response=self.client.get(reverse('consultation_list'))
+        self.assertNotContains(response, pinned)
         self.assertContains(response,'未找到相关答案后再发起咨询')
         notice=response.content.decode().split('<aside class="consultation-guidance"')[1].split('</aside>')[0]
         for name in ['notification_list','guide_list','policy_list','faq_list']:
@@ -167,6 +275,8 @@ class SupportTests(TestCase):
         self.assertIn(self.student.full_name,self.watermark_text(response))
         for response in [self.client.get(reverse('consultation_create')),
                          self.client.post(reverse('consultation_create'),{'subject':'缺少正文','category':'daily'})]:
+            self.assertContains(response, pinned)
+            self.assertLess(response.content.index(pinned.encode()), response.content.index(b'data-upload-form'))
             self.assertContains(response,'提问时，请一次性说明')
             self.assertContains(response,'前因后果')
             self.assertNotContains(response,'未找到相关答案后再发起咨询')

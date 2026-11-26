@@ -70,13 +70,32 @@ def student_identity_digest(students):
     return hashlib.sha256(json.dumps(content, ensure_ascii=False).encode()).hexdigest()
 
 
-@transaction.atomic
-def delete_students(ids, actor, expected_digest):
+def lock_selected_students(ids, actor, expected_digest):
     if not actor.is_active or not actor.is_staff:
-        raise ValidationError("仅管理员可以删除学生。")
-    students = list(User.objects.select_for_update().filter(pk__in=ids, is_staff=False, is_superuser=False, is_archived=False))
+        raise ValidationError("仅管理员可以归档或删除学生。")
+    students = list(User.objects.select_for_update().filter(pk__in=ids, is_staff=False, is_superuser=False, is_archived=False).order_by("pk"))
     if not ids or len(students) != len(set(ids)) or student_identity_digest(students) != expected_digest:
         raise ValidationError("名单或学生身份信息已经变化，请重新筛选并核对。")
+    return students
+
+
+def mark_students_archived(ids):
+    return User.objects.filter(pk__in=ids, is_staff=False, is_superuser=False, is_archived=False).update(
+        is_archived=True, is_active=False, online_until=None, session_revision=models.F("session_revision") + 1)
+
+
+@transaction.atomic
+def archive_students(ids, actor, expected_digest):
+    students = lock_selected_students(ids, actor, expected_digest)
+    archived = mark_students_archived(ids)
+    Audit.objects.bulk_create([Audit(actor=actor, action="批量归档停用学生", target=f"portal.User:{student.pk}")
+                               for student in students], batch_size=500)
+    return archived
+
+
+@transaction.atomic
+def delete_students(ids, actor, expected_digest):
+    students = lock_selected_students(ids, actor, expected_digest)
     archive_ids = protected_student_ids(ids)
     delete_ids = set(ids) - archive_ids
     if delete_ids:
@@ -88,8 +107,7 @@ def delete_students(ids, actor, expected_digest):
             archive_ids.update(delete_ids)
             delete_ids = set()
     if archive_ids:
-        User.objects.filter(pk__in=archive_ids, is_staff=False, is_superuser=False).update(
-            is_archived=True, is_active=False, online_until=None, session_revision=models.F("session_revision") + 1)
+        mark_students_archived(archive_ids)
     Audit.objects.bulk_create([Audit(actor=actor, action="归档停用学生（保留历史）" if student.pk in archive_ids else "删除学生（无业务记录）",
                                     target=f"portal.User:{student.pk}") for student in students], batch_size=500)
     return len(delete_ids), len(archive_ids)

@@ -5,17 +5,20 @@ from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, OperationalError, transaction
 from django.db.models import Q
+from django.db.models.functions import Concat
 from django.forms.models import model_to_dict
-from django.http import Http404
+from django.http import Http404, HttpResponseBadRequest
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
-from django.views.decorators.http import require_POST, require_safe
+from django.views.decorators.http import require_GET, require_POST, require_safe
 from .files import send_private_file
 from .forms import RegistrationFilterForm, RegistrationForm, RegistrationReviewForm
 from .models import Registration, RegistrationEvent
 from .registration_services import save_registration, withdraw_registration
+from .reports import export_registrations
 from .services import audit
+from .sorting import sort_for_page
 from .uploads import REGISTRATION_FILE_TYPES
 from .views import form_page, page_context, staff_only, student_only
 
@@ -25,7 +28,7 @@ def module_context(kind):
     if not prefix:
         raise Http404
     return {"kind": kind, "module_title": Registration.Kind(kind).label,
-            **{f"{action}_name": f"{prefix}_{action}" for action in ["list", "create", "detail", "review", "file", "withdraw", "resubmit"]}}
+            **{f"{action}_name": f"{prefix}_{action}" for action in ["list", "export", "create", "detail", "review", "file", "withdraw", "resubmit"]}}
 
 
 @login_required
@@ -40,27 +43,49 @@ def owned_registration(request, kind, pk):
     return get_object_or_404(qs, pk=pk)
 
 
+def filtered_registrations(user, kind, form):
+    qs = Registration.objects.select_related("student").filter(kind=kind)
+    if not user.is_staff:
+        qs = qs.filter(student=user)
+    if not form.is_valid():
+        return qs.none()
+    data = form.cleaned_data
+    if data["q"]:
+        query = data["q"]
+        qs = qs.alias(address_text=Concat("province", "city", "address")).filter(
+            Q(student_name__icontains=query) | Q(student_number__icontains=query) |
+            Q(employer__icontains=query) | Q(address_text__icontains=query))
+    if data["status"]:
+        qs = qs.filter(status=data["status"])
+    if data["start_date"] and data["start_date"] > date.min:
+        qs = qs.filter(ends_at__gte=timezone.make_aware(datetime.combine(data["start_date"], time.min)))
+    if data["end_date"]:
+        qs = qs.filter(starts_at__lte=timezone.make_aware(datetime.combine(data["end_date"], time.max)))
+    return qs
+
+
 @login_required
 def registration_list(request, kind):
     context = module_context(kind)
     form = RegistrationFilterForm(request.GET)
-    qs = Registration.objects.select_related("student").filter(kind=kind)
-    if not request.user.is_staff:
-        qs = qs.filter(student=request.user)
-    if form.is_valid():
-        data = form.cleaned_data
-        if data["q"]:
-            qs = qs.filter(Q(student_name__icontains=data["q"]) | Q(student_number__icontains=data["q"]) |
-                           Q(employer__icontains=data["q"]) | Q(address__icontains=data["q"]))
-        if data["status"]:
-            qs = qs.filter(status=data["status"])
-        if data["start_date"] and data["start_date"] > date.min:
-            qs = qs.filter(ends_at__gte=timezone.make_aware(datetime.combine(data["start_date"], time.min)))
-        if data["end_date"]:
-            qs = qs.filter(starts_at__lte=timezone.make_aware(datetime.combine(data["end_date"], time.max)))
-    else:
-        qs = qs.none()
+    qs = filtered_registrations(request.user, kind, form)
     return render(request, "portal/registration_list.html", {**context, **page_context(request, qs), "filter_form": form})
+
+
+@staff_only
+@require_GET
+def registration_export(request, kind):
+    context = module_context(kind)
+    form = RegistrationFilterForm(request.GET)
+    qs = filtered_registrations(request.user, kind, form)
+    qs, sorting = sort_for_page(request, qs, context["list_name"])
+    if not form.is_valid() or sorting.get("table_sort_error"):
+        return render(request, "portal/registration_list.html",
+            {**context, **page_context(request, qs), **sorting, "filter_form": form}, status=400)
+    try:
+        return export_registrations(request, qs, form, Registration.Kind(kind))
+    except ValidationError as exc:
+        return HttpResponseBadRequest(" ".join(exc.messages))
 
 
 @student_only

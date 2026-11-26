@@ -112,6 +112,11 @@ class ContentOrderMigrationTests(TransactionTestCase):
             model=current.get_model('portal',name)
             self.assertEqual(list(model.objects.values_list('pk',flat=True)),ids)
             values=[{key:value for key,value in row.items() if key!='display_order'} for row in model.objects.order_by('pk').values()]
+            if name == 'Notification':
+                migrated = current.get_model('portal', 'NotificationAttachment').objects.order_by('notification_id')
+                self.assertEqual(list(migrated.values_list('notification_id', 'file', 'original_name')),
+                                 [(row['id'], row['attachment'], f"{row['title']}.pdf") for row in rows])
+                rows = [{key: value for key, value in row.items() if key != 'attachment'} for row in rows]
             self.assertEqual(values,rows)
         executor=MigrationExecutor(connection);executor.migrate(before);restored=executor.loader.project_state(before).apps
         for name,(_,rows) in snapshots.items():self.assertEqual(list(restored.get_model('portal',name).objects.order_by('pk').values()),rows)
@@ -280,7 +285,7 @@ class ResourceCategoryMigrationTests(TransactionTestCase):
         self.assertEqual([Video.objects.get(pk=item.pk).legacy_category for item in videos], video_labels)
         self.assertEqual(new.get_model("portal", "Policy").objects.get(pk=policy.pk).published_revision_id, revisions[0].pk)
         self.assertTrue(Revision.objects.get(pk=revisions[1].pk).is_draft)
-        self.assertEqual(Revision.objects.filter(body="原正文不变", attachment="policyrevision/original.pdf").count(), 4)
+        self.assertEqual(Revision.objects.filter(body="原正文不变", attachments__file="policyrevision/original.pdf").count(), 4)
         self.assertTrue(Video.objects.get(pk=videos[1].pk).is_deleted)
         self.assertEqual(Video.objects.get(pk=videos[0].pk).file.name, "video/original-0.mp4")
         executor = MigrationExecutor(connection)

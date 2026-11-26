@@ -12,7 +12,7 @@ from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
-from .models import Audit, CadreTenure, ContentVisitDaily, StudentDailyActivity
+from .models import Audit, CadreTenure, ContentVisitDaily, Registration, RegistrationAttachment, RegistrationEvent, StudentDailyActivity
 
 
 MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
@@ -132,6 +132,52 @@ def filter_scope(form):
         values = value if isinstance(value, (list, tuple)) else [value]
         parts.append(str(field.label)+'：'+'、'.join(str(choices.get(item, item)) for item in values))
     return '；'.join(parts) or '全部符合权限的记录'
+
+
+def export_registrations(request, records, form, kind):
+    counts = dict(records.order_by().values_list("status").annotate(total=Count("pk")))
+    count = sum(counts.values())
+    ensure_size(count)
+    report = Report(f"{kind.label}报表", filter_scope(form))
+    summary = report.sheet("报表汇总", [("项目", 24), ("数值 / 说明", 50)])
+    report.row(summary, ["申请总数", count])
+    for status in Registration.Status:
+        report.row(summary, [status.label, counts.get(status, 0)])
+
+    columns = [("申请编号", 15), ("学号", 22), ("姓名", 20), ("院系", 25), ("所在班级", 25),
+               ("开始时间", 23), ("结束时间", 23)]
+    is_internship = kind == Registration.Kind.INTERNSHIP
+    if is_internship:
+        columns += [("实习单位", 32), ("实习岗位", 25), ("省份 / 地区", 20), ("城市", 20), ("实习地址", 50)]
+    else:
+        columns += [("租房原因", 20), ("其他原因说明", 40), ("省份 / 地区", 20), ("城市", 20), ("详细地址", 50),
+                    ("是否有校内宿舍", 22), ("校内宿舍号", 24)]
+    columns += [("本人联系电话", 25), ("紧急联系人", 22), ("紧急联系人电话", 25), ("审核状态", 16),
+                ("提交时间", 23), ("最近审核人", 23), ("最近审核时间", 23), ("审核意见", 50),
+                ("原申请编号", 16), ("附件文件名", 50)]
+    details = report.sheet("申请明细", columns)
+    reviews = RegistrationEvent.objects.filter(status__in=[Registration.Status.APPROVED, Registration.Status.REJECTED])
+    reviews = reviews.select_related("actor").order_by("-created_at", "-pk")
+    attachments = RegistrationAttachment.objects.only("registration_id", "original_name")
+    records = records.prefetch_related(Prefetch("events", queryset=reviews, to_attr="report_reviews"),
+                                       Prefetch("attachments", queryset=attachments))
+    dorm_labels = {True: "是", False: "否", None: ""}
+    for item in records.iterator(chunk_size=200):
+        review = item.report_reviews[0] if item.report_reviews else None
+        row = [item.pk, item.student_number or item.student.username, item.student_name or item.student.display_name,
+               item.student.department, item.student.student_class, local_datetime(item.starts_at), local_datetime(item.ends_at)]
+        if is_internship:
+            row += [item.employer, item.position, item.province, item.city, item.full_address]
+        else:
+            row += [item.get_rental_reason_display(), item.reason_detail, item.province, item.city, item.full_address,
+                    dorm_labels[item.has_dorm], item.dorm_number]
+        row += [item.contact, item.emergency_name, item.emergency_contact, item.get_status_display(),
+                local_datetime(item.created_at), review.actor.display_name if review else "",
+                local_datetime(review.created_at) if review else None, review.note if review else "", item.previous_id,
+                "、".join(attachment.original_name for attachment in item.attachments.all())]
+        report.row(details, row)
+    report.finish_sheet(details)
+    return report.response(request.user, count)
 
 
 def export_attendance(request, records, form):

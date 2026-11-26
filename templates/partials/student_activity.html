@@ -1,7 +1,86 @@
-<section class="panel student-activity-panel section-gap" id="student-activity">
-  <div class="activity-panel-heading"><div><p class="eyebrow">STUDENT ENGAGEMENT</p><h2>月度活跃情况</h2><p>最近活跃：<span data-student-last-seen>{{ item.last_seen_at|date:'Y-m-d H:i'|default:'暂无记录' }}</span></p></div><form method="get" class="activity-month-filter">{% include 'partials/preserve_page_size.html' %}<label for="{{ activity_form.month.id_for_label }}">查看月份</label>{{ activity_form.month }}<button class="button secondary" type="submit">查看</button></form></div>
-  {% if activity_form.errors %}<div class="notice error" role="alert">{{ activity_form.month.errors }}</div>{% else %}
-  <div class="activity-overview"><div class="activity-score"><span>{{ student_activity.month|date:'Y年n月' }} · {{ student_activity.label }}</span><strong>{{ student_activity.rate|floatformat:'-1' }}<small>%</small></strong><div class="activity-meter"><i style="width:{{ student_activity.rate }}%"></i></div><p>活跃 {{ student_activity.days }} / {{ student_activity.elapsed }} 天</p></div><div class="activity-content-counts"><div class="activity-click-total"><span>本月内容点击量</span><strong>{{ student_activity.clicks }}</strong></div><div class="activity-kind-grid">{% for row in student_activity.kinds %}<div><span>{{ row.label }}</span><strong>{{ row.count }}</strong></div>{% endfor %}</div></div></div>
-  <div class="activity-calendar-heading"><h3>活跃日历</h3><span><i></i>当天有访问或操作</span></div><div class="activity-calendar" aria-label="{{ student_activity.month|date:'Y年n月' }}活跃日历">{% for day in '一二三四五六日' %}<span class="activity-weekday">{{ day }}</span>{% endfor %}{% for blank in student_activity.offset %}<span aria-hidden="true"></span>{% endfor %}{% for day in student_activity.calendar %}<span class="activity-day{% if day.active %} is-active{% endif %}{% if day.future %} is-future{% endif %}" title="{{ student_activity.month|date:'Y-m' }}-{{ day.day }}：{% if day.active %}有活跃记录{% elif day.future %}尚未到来{% else %}无活跃记录{% endif %}">{{ day.day }}<small>{% if day.active %}活跃{% elif day.future %}—{% else %}无记录{% endif %}</small></span>{% endfor %}</div>
-  {% endif %}<p class="activity-definition">活跃率＝当月活跃天数 ÷ 该月已过自然日数；历史月份按整月计算。达到60%为高活跃，30%至不足60%为中等活跃，有记录但不足30%为低活跃。访问页面或在可见页面实际操作计为活跃，后台停留不计；统计自功能启用起记录。</p>
+{% load l10n %}
+<section class="profile-section" id="student-activity" aria-labelledby="student-activity-title">
+  <div class="profile-section-heading">
+    <h2 id="student-activity-title">月度活跃情况</h2>
+    <p>最近活跃 <span data-student-last-seen>{{ item.last_seen_at|date:'Y-m-d H:i'|default:'暂无记录' }}</span></p>
+  </div>
+  <div class="profile-activity-layout">
+    {% if student_activity.valid %}
+      <div class="profile-activity-summary">
+        <section class="panel activity-card activity-summary-card">
+          <h3>活跃概览</h3>
+          <div class="activity-score-row">
+            <strong>{{ student_activity.rate|floatformat:'-1' }}%</strong>
+            <div><span>活跃 {{ student_activity.days }} / {{ student_activity.elapsed }} 天</span><small>{{ student_activity.label }}</small></div>
+          </div>
+          <progress class="activity-meter" max="100" value="{{ student_activity.rate|unlocalize }}" aria-label="当月活跃率">{{ student_activity.rate }}%</progress>
+        </section>
+        <section class="panel activity-card activity-click-card">
+          <h3>内容点击量</h3>
+          <div class="activity-click-breakdown">
+            <strong aria-label="本月点击总量">{{ student_activity.clicks }}</strong>
+            <dl>
+              {% for row in student_activity.kinds %}<div><dt>{{ row.label }}</dt><dd>{{ row.count }}</dd></div>{% endfor %}
+            </dl>
+          </div>
+        </section>
+      </div>
+    {% endif %}
+
+    <section class="panel activity-card activity-heatmap-card">
+      <header class="activity-heatmap-heading">
+        <h3>活跃日历</h3>
+        <form method="get" action="#student-activity" class="activity-period-filter" data-activity-filter
+              data-current-year="{{ activity_today.year|unlocalize }}" data-current-month="{{ activity_today.month|unlocalize }}">
+          {% include 'partials/preserve_page_size.html' %}
+          <label class="sr-only" for="activity-year">活跃年份</label>
+          <select id="activity-year" name="year">
+            {% for year in activity_years %}<option value="{{ year|unlocalize }}"{% if year == student_activity.month.year %} selected{% endif %}>{{ year|unlocalize }} 年</option>{% endfor %}
+          </select>
+          <label class="sr-only" for="activity-month">活跃月份</label>
+          <select id="activity-month" name="month_number">
+            {% for month in activity_months %}<option value="{{ month|unlocalize }}"{% if month == student_activity.month.month %} selected{% endif %}>{{ month }} 月</option>{% endfor %}
+          </select>
+          <button class="button secondary" type="submit">查询</button>
+        </form>
+      </header>
+
+      {% if activity_form.errors %}
+        <div class="notice error" role="alert">{{ activity_form.month.errors }}</div>
+      {% else %}
+        {% with heatmap=student_activity.heatmap %}
+          <div class="activity-heatmap-scroll" tabindex="0" role="region" aria-label="{{ student_activity.month|date:'Y' }}年活跃日历，可横向滚动" data-activity-heatmap>
+            <div class="activity-heatmap" style="--activity-weeks:{{ heatmap.weeks }}">
+              <div class="activity-heatmap-labels" aria-hidden="true">
+                {% for label in heatmap.labels %}<span style="grid-column:{{ label.column }} / span 4">{{ label.month }}月</span>{% endfor %}
+              </div>
+              <div class="activity-heatmap-grid" aria-hidden="true">
+                {% for day in heatmap.cells %}
+                  {% if day %}
+                    <span class="activity-heatmap-cell activity-level-{{ day.level }}{% if day.future %} is-future{% endif %}{% if day.selected %} is-selected-month{% endif %}"
+                          title="{{ day.date|date:'Y-m-d' }} · {% if day.future %}尚未到来{% elif day.clicks %}内容点击 {{ day.clicks }} 次{% elif day.active %}有活跃记录{% else %}无活跃记录{% endif %}"></span>
+                  {% else %}
+                    <span class="activity-heatmap-cell is-empty"></span>
+                  {% endif %}
+                {% endfor %}
+              </div>
+            </div>
+          </div>
+        {% endwith %}
+        <div class="activity-heatmap-footer">
+          <span>{{ student_activity.month|date:'Y年n月' }}<span class="activity-selected-marker" aria-hidden="true"></span></span>
+          <div class="activity-heatmap-legend" role="img" aria-label="无记录、有活动、1 至 4 次点击、5 次及以上点击">
+            少 <i class="activity-level-0" title="无活跃记录"></i><i class="activity-level-1" title="有活跃记录"></i><i class="activity-level-2" title="1 至 4 次内容点击"></i><i class="activity-level-3" title="5 次及以上内容点击"></i> 多
+          </div>
+        </div>
+      {% endif %}
+    </section>
+  </div>
+  {% if student_activity.valid %}
+    <details class="activity-statistics-note">
+      <summary>统计说明</summary>
+      <p>活跃率按当月活跃天数除以已过自然日数计算，历史月份按整月计算。达到 60% 为高活跃，30% 至不足 60% 为中等活跃，其余有记录的月份为低活跃。</p>
+      <p>访问页面或实际操作计为活跃，后台停留不计。日历颜色加深表示当天的内容点击更多。统计自功能启用起记录。</p>
+    </details>
+  {% endif %}
 </section>

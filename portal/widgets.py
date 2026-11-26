@@ -1,6 +1,23 @@
 from django import forms
 
 
+class ApplicationDateInput(forms.DateTimeInput):
+    template_name = "widgets/application_date.html"
+
+    def __init__(self, *, with_time=True):
+        self.with_time = with_time
+        super().__init__(
+            format="%Y-%m-%d %H:%M" if with_time else "%Y-%m-%d",
+            attrs={"placeholder": "YYYY-MM-DD HH:mm" if with_time else "YYYY-MM-DD"},
+        )
+
+    def get_context(self, name, value, attrs):
+        context = super().get_context(name, value, attrs)
+        context["native_type"] = "datetime-local" if self.with_time else "date"
+        context["picker_label"] = "选择时间" if self.with_time else "选择日期"
+        return context
+
+
 class DropdownCheckboxSelect(forms.CheckboxSelectMultiple):
     template_name = "widgets/dropdown_checkbox_select.html"
     option_template_name = "widgets/dropdown_checkbox_option.html"

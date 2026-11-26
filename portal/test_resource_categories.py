@@ -1,4 +1,5 @@
 import tempfile
+from unittest.mock import patch
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
 from django.urls import reverse
@@ -63,6 +64,19 @@ class ResourceCategoryTests(TestCase):
         item = Policy.objects.latest("pk")
         self.assertEqual(item.revisions.get().category, "safety")
         self.assertEqual(item.status, "draft")
+
+    def test_video_upload_reports_size_error_with_filename(self):
+        self.client.force_login(self.admin)
+        url = reverse("video_create")
+        fields = {"title": "大视频", "category": "class_group"}
+        upload = self.upload()
+        with patch("portal.forms.VIDEO_MAX_FILE_BYTES", upload.size - 1):
+            response = self.client.post(url, {**fields, "file": upload})
+        self.assertContains(response, "“course.mp4”超过 500 MB 上限")
+        self.assertEqual(response.context["form"].errors.as_data()["file"][0].code, "file_too_large")
+        self.assertEqual(response.context["form"]["title"].value(), fields["title"])
+        self.assertFalse(Video.objects.exists())
+        self.assertContains(self.client.post(url, fields), "请选择要上传的 MP4 视频。")
 
     def test_video_upload_requires_category_and_saves_selection(self):
         self.client.force_login(self.admin)

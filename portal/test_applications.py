@@ -2,11 +2,15 @@ import csv
 import io
 import re
 import tempfile
+from datetime import datetime, timedelta
 from unittest.mock import patch
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import Client, TestCase, override_settings
 from django.urls import reverse
-from .models import Leave, Registration, RegistrationAttachment, RegistrationEvent, User
+from django.utils import timezone
+from openpyxl import load_workbook
+from .models import Audit, Leave, Registration, RegistrationAttachment, RegistrationEvent, User
+from .reports import MIME
 
 
 @override_settings(PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"])
@@ -30,7 +34,8 @@ class ApplicationTests(TestCase):
 
     def data(self, kind="internship", **extra):
         return {"starts_at": "2026-11-10T08:00", "ends_at": "2026-12-10T18:00", "employer": "研究院",
-                "position": "研发实习生", "address": "浙江省杭州市西湖区示例路1号2栋301室", "contact": "13800000000",
+                "position": "研发实习生", "province": "浙江省", "city": "杭州市",
+                "address": "西湖区示例路1号2栋301室", "contact": "13800000000",
                 "emergency_name": "张家长", "emergency_contact": "13900000000", "rental_reason": "research",
                 "has_dorm": "no", "attachments": self.upload(), **extra}
 
@@ -222,6 +227,96 @@ class ApplicationTests(TestCase):
                 "province": "浙江省", "city": "杭州市", "contact": "13800000000", "tutor_signature": "no",
                 "attachments": self.upload(), **extra}
 
+    def test_leave_phone_checks_format_and_preserves_valid_numbers(self):
+        url = reverse("leave_create")
+        self.assertIn('type="tel"', str(self.client.get(url).context["form"]["contact"]))
+        for number in ["1380013800", "12800138000", "013800000000", "+86 1381234567", "联系王老师", "abc13800138000"]:
+            with self.subTest(number=number):
+                response = self.client.post(url, self.leave_data(contact=number))
+                self.assertEqual(response.context["form"].errors.as_data()["contact"][0].code, "invalid_phone")
+        self.assertFalse(Leave.objects.exists())
+        for number in ["13800138000", "+86 138 0013 8000", "0571-12345678 转 123", "+86 (10) 12345678", "+1 202 555 0100"]:
+            with self.subTest(number=number):
+                self.assertEqual(self.client.post(url, self.leave_data(contact=number)).status_code, 302)
+                self.assertEqual(Leave.objects.latest("pk").contact, number)
+
+    def test_internship_and_rental_validate_both_phone_fields(self):
+        for kind in Registration.Kind.values:
+            with self.subTest(kind=kind):
+                url = reverse(f"{kind}_create")
+                response = self.client.post(url, self.data(kind, contact="联系电话", emergency_contact="139abc0000"))
+                for field in ["contact", "emergency_contact"]:
+                    self.assertEqual(response.context["form"].errors.as_data()[field][0].code, "invalid_phone")
+                self.assertFalse(Registration.objects.filter(kind=kind).exists())
+                item = self.create(kind, contact="138-0013-8000", emergency_contact="(0571) 12345678")
+                self.assertEqual((item.contact, item.emergency_contact), ("138-0013-8000", "(0571) 12345678"))
+
+    def test_registration_reports_follow_filters_and_sort_without_pagination(self):
+        for kind in Registration.Kind.values:
+            with self.subTest(kind=kind):
+                self.client.force_login(self.student)
+                export = reverse(f"{kind}_export")
+                listing = reverse(f"{kind}_list")
+                self.assertNotContains(self.client.get(listing), export)
+                self.assertEqual(self.client.get(export).status_code, 403)
+                first = self.create(kind, contact="+86 13800138000", employer="=1+1", rental_reason="other",
+                                    reason_detail="需要照顾家人", has_dorm="yes", dorm_number="东区301")
+                second = self.create(kind, starts_at="2026-11-12T22:00")
+                outside = self.create(kind, starts_at="2026-10-01T09:00", ends_at="2026-10-03T18:00")
+                self.create(kind)
+                self.client.force_login(self.other)
+                another_student = self.create(kind)
+
+                self.client.force_login(self.admin)
+                for item in [first, second, outside, another_student]:
+                    self.client.post(reverse(f"{kind}_review", args=[item.pk]), {"action": "approve", "note": "材料已核对"})
+                filters = {"q": self.student.username, "status": "approved", "start_date": "2026-11-11",
+                           "end_date": "2026-11-12", "sort": "id", "direction": "desc", "per_page": 1, "page": 2}
+                page = self.client.get(listing, filters)
+                self.assertContains(page, f'formaction="{export}"')
+                self.assertEqual([item.pk for item in page.context["page_obj"]], [first.pk])
+
+                response = self.client.get(export, filters)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response["Content-Type"], MIME)
+                self.assertEqual(response["Cache-Control"], "private, no-store")
+                with io.BytesIO(b"".join(response.streaming_content)) as stream:
+                    workbook = load_workbook(stream, read_only=True)
+                    try:
+                        summary = list(workbook["报表汇总"].values)
+                        self.assertEqual(summary[5][:2], ("申请总数", 2))
+                        rows = iter(workbook["申请明细"].iter_rows(min_row=5))
+                        headings = [cell.value for cell in next(rows)]
+                        results = [dict(zip(headings, row)) for row in rows]
+                        self.assertEqual([row["申请编号"].value for row in results], [second.pk, first.pk])
+                        exported = results[1]
+                        self.assertEqual(exported["学号"].value, "001234")
+                        self.assertEqual(exported["本人联系电话"].value, "+86 13800138000")
+                        self.assertEqual(exported["紧急联系人电话"].value, "13900000000")
+                        self.assertEqual(exported["开始时间"].value, datetime(2026, 11, 10, 8))
+                        self.assertEqual(exported["审核意见"].value, "材料已核对")
+                        self.assertEqual(exported["最近审核人"].value, self.admin.full_name)
+                        self.assertEqual(exported["附件文件名"].value, "申请表.pdf")
+                        if kind == Registration.Kind.INTERNSHIP:
+                            self.assertEqual(exported["实习单位"].value, "=1+1")
+                            self.assertEqual(exported["实习单位"].data_type, "s")
+                        else:
+                            self.assertEqual(exported["其他原因说明"].value, "需要照顾家人")
+                            self.assertEqual(exported["校内宿舍号"].value, "东区301")
+                    finally:
+                        workbook.close()
+                self.assertTrue(Audit.objects.filter(actor=self.admin, action=f"导出{Registration.Kind(kind).label}报表").exists())
+
+    def test_registration_reports_reject_invalid_filters_and_sort(self):
+        self.client.force_login(self.admin)
+        for kind in Registration.Kind.values:
+            for filters in [{"status": "unknown"}, {"start_date": "2026-11-12", "end_date": "2026-11-01"}, {"sort": "unknown"}]:
+                with self.subTest(kind=kind, filters=filters):
+                    response = self.client.get(reverse(f"{kind}_export"), filters)
+                    self.assertEqual(response.status_code, 400)
+                    self.assertNotIn("Content-Disposition", response.headers)
+        self.assertFalse(Audit.objects.filter(action__startswith="导出").exists())
+
     def test_leave_accepts_arbitrary_formats_and_downloads_only_with_permission(self):
         files = [self.upload("情况说明.html", b"<p>evidence</p>"), self.upload("report", b"plain file")]
         url = reverse("leave_create")
@@ -280,6 +375,7 @@ class ApplicationTests(TestCase):
 
     def test_tutor_signature_unselected_and_accepts_only_explicit_yes_or_no(self):
         response = self.client.get(reverse("leave_create"))
+        self.assertFalse(response.context["form"].is_bound)
         self.assertFalse(response.context["form"]["tutor_signature"].value())
         for value in ["", "maybe"]:
             self.assertIn("tutor_signature", self.client.post(reverse("leave_create"), self.leave_data(tutor_signature=value)).context["form"].errors)
@@ -310,3 +406,54 @@ class ApplicationTests(TestCase):
         for name, args in [("applications_home", []), ("internship_list", []), ("rental_list", []), ("internship_create", []),
                            ("rental_create", []), ("internship_detail", [item.pk]), ("internship_file", [item.pk, attachment.pk])]:
             self.assertEqual(self.client.get(reverse(name, args=args)).status_code, 302)
+
+    def test_application_province_and_city_must_match(self):
+        forms = {"leave_create": self.leave_data, "internship_create": self.data,
+                 "rental_create": lambda **extra: self.data("rental", **extra)}
+        for url_name, data in forms.items():
+            url = reverse(url_name)
+            with self.subTest(form=url_name):
+                form_page = self.client.get(url)
+                self.assertContains(form_page, 'data-application-province')
+                self.assertContains(form_page, 'data-application-city')
+                self.assertContains(form_page, '<optgroup label="湖北省">')
+                for address, rejected_field in [({"province": "未知省份"}, "province"),
+                                                ({"city": "武汉市"}, "city"), ({"city": ""}, "city")]:
+                    response = self.client.post(url, data(**address))
+                    self.assertIn(rejected_field, response.context["form"].errors)
+        self.assertFalse(Leave.objects.exists())
+        self.assertFalse(Registration.objects.exists())
+
+    def test_past_leave_uses_fixed_format_in_form_and_detail(self):
+        minute = timezone.localtime().replace(second=0, microsecond=0)
+        start, end = minute - timedelta(days=3), minute - timedelta(days=2)
+        url = reverse("leave_create")
+        self.assertContains(self.client.get(url), "补请假可选择今天以前的开始时间")
+        data = self.leave_data(starts_at=start.strftime("%Y-%m-%d %H:%M"), ends_at=end.strftime("%Y-%m-%d %H:%M"))
+        self.assertEqual(self.client.post(url, data).status_code, 302)
+        item = Leave.objects.get()
+        self.assertEqual(item.starts_at, start)
+        self.assertEqual(item.ends_at, end)
+        self.assertContains(self.client.get(reverse("leave_detail", args=[item.pk])), data["starts_at"])
+        item.status = Leave.Status.REJECTED
+        item.save(update_fields=["status"])
+        page = self.client.get(url, {"from": item.pk})
+        self.assertContains(page, f'value="{data["starts_at"]}"')
+        self.assertContains(page, 'placeholder="YYYY-MM-DD HH:mm"')
+
+    def test_regions_persist_search_export_and_preserve_legacy_addresses(self):
+        item = self.create("rental", province="湖北省", city="仙桃市", address="示例路1号301室")
+        full_address = "湖北省仙桃市示例路1号301室"
+        self.assertEqual(item.full_address, full_address)
+        self.assertContains(self.client.get(reverse("rental_detail", args=[item.pk])), full_address)
+        self.assertEqual(list(self.client.get(reverse("rental_list"), {"q": full_address}).context["page_obj"]), [item])
+        self.client.force_login(self.admin)
+        export = self.client.get(reverse("rental_export"))
+        book = load_workbook(io.BytesIO(b"".join(export.streaming_content)), read_only=True)
+        headers, row = list(book["申请明细"].iter_rows(min_row=5, values_only=True))
+        book.close()
+        for name, value in [("省份 / 地区", "湖北省"), ("城市", "仙桃市"), ("详细地址", full_address)]:
+            self.assertEqual(row[headers.index(name)], value)
+        item.province, item.city, item.address = "", "", full_address
+        item.save(update_fields=["province", "city", "address"])
+        self.assertContains(self.client.get(reverse("rental_detail", args=[item.pk])), full_address)

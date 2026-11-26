@@ -137,7 +137,7 @@ class ReviewRegressionTests(TestCase):
             with patch("portal.views.audit", side_effect=IntegrityError("simulated failure")):
                 with self.assertRaises(IntegrityError):
                     self.client.post(reverse("notification_create"), {"title": "失败通知", "category": "other", "body": "正文",
-                        "attachment": SimpleUploadedFile("notice.pdf", b"%PDF-1.4 test")})
+                        "attachments": SimpleUploadedFile("notice.pdf", b"%PDF-1.4 test")})
             self.assertFalse(Notification.objects.exists())
             from pathlib import Path
             self.assertEqual([path for path in Path(folder).rglob("*") if path.is_file()], [])
@@ -157,15 +157,15 @@ class ReviewRegressionTests(TestCase):
         with tempfile.TemporaryDirectory() as folder, override_settings(MEDIA_ROOT=folder):
             self.client.force_login(self.admin)
             item = Policy.objects.create(created_by=self.admin, status="published")
-            revision = PolicyRevision.objects.create(policy=item, title="原制度", body="原正文", category="daily", is_draft=False,
-                attachment=SimpleUploadedFile("old.pdf", b"%PDF-1.4 original"))
+            revision = PolicyRevision.objects.create(policy=item, title="原制度", body="原正文", category="daily", is_draft=False)
+            attachment = revision.attachments.create(original_name="old.pdf", file=SimpleUploadedFile("old.pdf", b"%PDF-1.4 original"))
             item.published_revision = revision
             item.save()
-            original_path = revision.attachment.path
+            original_path = attachment.file.path
             with patch("portal.views.audit", side_effect=IntegrityError("simulated failure")):
                 with self.assertRaises(IntegrityError):
                     self.client.post(reverse("policy_edit", args=[item.pk]), {"title": "新草稿", "category": "party", "body": "新正文",
-                        "attachment": SimpleUploadedFile("new.pdf", b"%PDF-1.4 new")})
+                        "attachments": SimpleUploadedFile("new.pdf", b"%PDF-1.4 new")})
             from pathlib import Path
             self.assertEqual([path for path in Path(folder).rglob("*") if path.is_file()], [Path(original_path)])
             self.assertEqual(PolicyRevision.objects.count(), 1)

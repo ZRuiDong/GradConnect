@@ -8,8 +8,8 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 from .forms import NotificationForm
-from .models import Audit, Notification, User
-from .uploads import NOTIFICATION_FILE_TYPES, NOTIFICATION_MAX_FILE_BYTES
+from .models import Audit, Notification, NotificationAttachment, User
+from .uploads import NOTIFICATION_FILE_TYPES, MAX_ATTACHMENT_BYTES
 
 
 @override_settings(PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"])
@@ -113,6 +113,11 @@ class NotificationTests(TestCase):
         self.assertNotContains(response, self.withdrawn.title)
         self.assertNotContains(response, "发布通知</a>")
         self.assertNotContains(response, 'name="status"')
+        self.assertContains(response, 'class="notification-row-link"')
+        self.assertContains(response, 'class="notification-row-date"')
+        self.assertContains(response, "总点击量 0")
+        self.assertNotContains(response, 'class="resource-metrics"')
+        self.assertNotContains(response, 'class="notification-row-order"')
         self.assertEqual(response.context["page_obj"].paginator.count, 1)
         response = self.client.get(reverse("notification_list"), {"q": self.withdrawn.title, "status": "withdrawn"})
         self.assertEqual(response.context["page_obj"].paginator.count, 0)
@@ -168,7 +173,7 @@ class NotificationTests(TestCase):
         self.client.post(url)
         self.client.post(url)
         self.assertEqual(Audit.objects.filter(action="撤下通知").count(), 1)
-        self.assertEqual(self.client.post(reverse("notification_action", args=[self.published.pk, "delete"])).status_code, 404)
+        self.assertEqual(self.client.post(reverse("notification_action", args=[self.published.pk, "unknown"])).status_code, 404)
         self.client.post(reverse("notification_action", args=[self.published.pk, "publish"]))
         self.published.refresh_from_db()
         stamp = self.published.published_at
@@ -182,10 +187,39 @@ class NotificationTests(TestCase):
         self.assertEqual(client.post(reverse("notification_create"), self.data()).status_code, 403)
         self.assertEqual(client.post(reverse("notification_edit", args=[self.published.pk]), self.data()).status_code, 403)
         self.assertEqual(client.post(reverse("notification_action", args=[self.published.pk, "withdraw"])).status_code, 403)
+        self.assertEqual(client.post(reverse("notification_action", args=[self.withdrawn.pk, "delete"])).status_code, 403)
+
+    def test_only_staff_can_delete_withdrawn_notification(self):
+        pk = self.withdrawn.pk
+        attachment = self.withdrawn.attachments.create(file=self.pdf(), original_name="材料.pdf")
+        attachment_pk = attachment.pk
+        detail = reverse("notification_detail", args=[pk])
+        delete = reverse("notification_action", args=[pk, "delete"])
+        published_delete = reverse("notification_action", args=[self.published.pk, "delete"])
+
+        self.assertEqual(self.client.post(delete).status_code, 302)
+        self.client.force_login(self.student)
+        self.assertEqual(self.client.post(delete).status_code, 403)
+        self.client.force_login(self.other_admin)
+        self.assertNotContains(self.client.get(reverse("notification_detail", args=[self.published.pk])), published_delete)
+        self.assertEqual(self.client.post(published_delete).status_code, 404)
+        withdrawn_page = self.client.get(detail)
+        self.assertContains(withdrawn_page, delete)
+        self.assertContains(withdrawn_page, "确认删除？")
+        self.assertEqual(self.client.get(delete).status_code, 405)
+
+        self.assertRedirects(self.client.post(delete), reverse("notification_list"))
+        self.assertFalse(Notification.objects.filter(pk=pk).exists())
+        self.assertFalse(NotificationAttachment.objects.filter(pk=attachment_pk).exists())
+        self.assertNotContains(self.client.get(reverse("notification_list"), {"status": "withdrawn"}), self.withdrawn.title)
+        self.assertEqual(self.client.get(detail).status_code, 404)
+        self.assertEqual(self.client.get(reverse("notification_attachment", args=[pk, attachment_pk])).status_code, 404)
+        self.assertEqual(self.client.post(delete).status_code, 404)
+        self.assertTrue(Audit.objects.filter(actor=self.other_admin, action="删除通知", target=f"portal.Notification:{pk}").exists())
 
     def test_pdf_only_notice_preview_download_and_withdrawal(self):
         self.client.force_login(self.admin)
-        self.client.post(reverse("notification_create"), self.data(body="", attachment=self.pdf()))
+        self.client.post(reverse("notification_create"), self.data(body="", attachments=self.pdf()))
         item = Notification.objects.get(title="新的通知")
         self.client.force_login(self.student)
         self.assertContains(self.client.get(reverse("notification_detail", args=[item.pk])), "PDF 预览")
@@ -205,27 +239,27 @@ class NotificationTests(TestCase):
         self.assertEqual(self.client.get(url + "?download=1").status_code, 404)
 
     def test_attachment_signature_validated_and_missing_attachment_is_404(self):
-        form = NotificationForm(data=self.data(), files={"attachment": self.pdf(b"not a PDF")})
+        form = NotificationForm(data=self.data(), files={"attachments": self.pdf(b"not a PDF")})
         self.assertFalse(form.is_valid())
         self.client.force_login(self.student)
         self.assertEqual(self.client.get(reverse("notification_file", args=[self.published.pk])).status_code, 404)
 
     def test_attachment_can_be_replaced_or_removed(self):
-        self.published.attachment.save("old.pdf", self.pdf(b"%PDF-old"))
-        old_path = self.published.attachment.name
+        original = self.published.attachments.create(file=self.pdf(b"%PDF-old"), original_name="old.pdf")
         self.client.force_login(self.admin)
-        self.client.post(reverse("notification_edit", args=[self.published.pk]), self.data(attachment=self.pdf(b"%PDF-new")))
-        self.published.refresh_from_db()
-        self.assertNotEqual(self.published.attachment.name, old_path)
+        edit = reverse("notification_edit", args=[self.published.pk])
+        self.client.post(edit, self.data(attachments=[self.pdf(b"%PDF-new"), self.document(".txt")]))
+        self.assertEqual(self.published.attachments.count(), 3)
+        self.client.post(edit, self.data(remove_attachments=[original.pk]))
+        self.assertEqual(self.published.attachments.count(), 2)
         self.client.force_login(self.student)
         url = reverse("notification_file", args=[self.published.pk])
         response = self.client.get(url)
         self.assertEqual(b"".join(response.streaming_content), b"%PDF-new")
-        response.close()
+        self.assertEqual(self.client.get(reverse("notification_attachment", args=[self.published.pk, original.pk])).status_code, 404)
         self.client.force_login(self.admin)
-        self.client.post(reverse("notification_edit", args=[self.published.pk]), self.data(**{"attachment-clear": "on"}))
-        self.published.refresh_from_db()
-        self.assertFalse(self.published.attachment)
+        self.client.post(edit, self.data(remove_attachments=list(self.published.attachments.values_list("pk", flat=True))))
+        self.assertFalse(self.published.attachments.exists())
         self.client.force_login(self.student)
         self.assertEqual(self.client.get(url).status_code, 404)
 
@@ -257,7 +291,7 @@ class NotificationTests(TestCase):
                 upload = self.document(extension)
                 original = upload.read()
                 upload.seek(0)
-                response = self.client.post(reverse("notification_create"), self.data(title="附件通知" + extension, body="", attachment=upload))
+                response = self.client.post(reverse("notification_create"), self.data(title="附件通知" + extension, body="", attachments=upload))
                 item = Notification.objects.get(title="附件通知" + extension)
                 self.assertRedirects(response, reverse("notification_detail", args=[item.pk]))
                 self.client.force_login(self.student)
@@ -284,24 +318,24 @@ class NotificationTests(TestCase):
                         SimpleUploadedFile("encoding.txt", b"\xff\xff\xff"), self.document(".xlsx")])
         invalid[-1].name = "wrong.pptx"
         oversized = self.document(".pdf")
-        oversized.size = NOTIFICATION_MAX_FILE_BYTES + 1
+        oversized.size = MAX_ATTACHMENT_BYTES + 1
         invalid.append(oversized)
         for upload in invalid:
             with self.subTest(filename=upload.name):
-                form = NotificationForm(data=self.data(), files={"attachment": upload})
+                form = NotificationForm(data=self.data(), files={"attachments": upload})
                 self.assertFalse(form.is_valid())
-                self.assertIn("attachment", form.errors)
+                self.assertIn("attachments", form.errors)
         self.assertEqual(Notification.objects.count(), 2)
 
     def test_text_encodings_and_uppercase_extension_are_accepted(self):
         for encoding in ["utf-8-sig", "gb18030", "utf-16"]:
             with self.subTest(encoding=encoding):
-                form = NotificationForm(data=self.data(), files={"attachment": SimpleUploadedFile("通知.TXT", "中文通知\r\n正文".encode(encoding))})
+                form = NotificationForm(data=self.data(), files={"attachments": SimpleUploadedFile("通知.TXT", "中文通知\r\n正文".encode(encoding))})
                 self.assertTrue(form.is_valid(), form.errors)
         upload = self.document(".docx")
         upload.name = "通知.DOCX"
         self.client.force_login(self.admin)
-        self.client.post(reverse("notification_create"), self.data(attachment=upload))
+        self.client.post(reverse("notification_create"), self.data(attachments=upload))
         item = Notification.objects.get(title="新的通知")
         response = self.client.get(reverse("notification_file", args=[item.pk]))
         self.assertEqual(response["Content-Type"], NOTIFICATION_FILE_TYPES[".docx"])
@@ -311,7 +345,7 @@ class NotificationTests(TestCase):
         for extension in [".docx", ".png"]:
             with self.subTest(extension=extension):
                 self.client.force_login(self.admin)
-                self.client.post(reverse("notification_create"), self.data(title="撤下附件" + extension, attachment=self.document(extension)))
+                self.client.post(reverse("notification_create"), self.data(title="撤下附件" + extension, attachments=self.document(extension)))
                 item = Notification.objects.get(title="撤下附件" + extension)
                 self.client.post(reverse("notification_action", args=[item.pk, "withdraw"]))
                 self.client.force_login(self.student)
@@ -329,34 +363,32 @@ class NotificationTests(TestCase):
                 response.close()
 
     def test_replacing_pdf_with_word_then_image_updates_view_and_retains_on_text_edit(self):
-        self.published.attachment.save("original.pdf", self.pdf())
+        self.published.attachments.create(file=self.pdf(), original_name="original.pdf")
         self.client.force_login(self.admin)
         url = reverse("notification_edit", args=[self.published.pk])
         for extension in [".docx", ".png"]:
-            self.client.post(url, self.data(attachment=self.document(extension)))
-            self.published.refresh_from_db()
-            name = self.published.attachment.name
+            previous = self.published.attachments.get()
+            self.client.post(url, self.data(attachments=self.document(extension), remove_attachments=[previous.pk]))
+            attachment = self.published.attachments.get()
             self.client.post(url, self.data(summary="只更新摘要"))
-            self.published.refresh_from_db()
-            self.assertEqual(self.published.attachment.name, name)
+            self.assertEqual(self.published.attachments.get().pk, attachment.pk)
             detail = self.client.get(reverse("notification_detail", args=[self.published.pk]))
             self.assertNotContains(detail, 'class="pdf-preview"')
             self.assertEqual(b'class="notification-image-preview"' in detail.content, extension == ".png")
-        response = self.client.post(url, self.data(body="", **{"attachment-clear": "on"}))
+        response = self.client.post(url, self.data(body="", remove_attachments=[attachment.pk]))
         self.assertContains(response, "请填写通知正文或上传附件")
-        self.published.refresh_from_db()
-        self.assertTrue(self.published.attachment)
-        self.client.post(url, self.data(**{"attachment-clear": "on"}))
+        self.assertTrue(self.published.attachments.exists())
+        self.client.post(url, self.data(remove_attachments=[attachment.pk]))
         self.assertEqual(self.client.get(reverse("notification_file", args=[self.published.pk])).status_code, 404)
 
     @override_settings(USE_X_ACCEL_REDIRECT=True)
     def test_non_pdf_production_internal_delivery_uses_correct_mime_and_download(self):
-        self.published.attachment.save("notice.docx", self.document(".docx"))
+        self.published.attachments.create(file=self.document(".docx"), original_name="notice.docx")
         self.client.force_login(self.student)
         response = self.client.get(reverse("notification_file", args=[self.published.pk]))
         self.assertEqual(response["Content-Type"], NOTIFICATION_FILE_TYPES[".docx"])
         self.assertTrue(response["Content-Disposition"].startswith("attachment;"))
-        self.assertIn("/_protected/notification/", response["X-Accel-Redirect"])
+        self.assertIn("/_protected/notificationattachment/", response["X-Accel-Redirect"])
         self.assertTrue(response["X-Accel-Redirect"].endswith(".docx"))
 
     def test_category_filter_and_search_persist_across_pages(self):

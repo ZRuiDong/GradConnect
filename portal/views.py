@@ -11,7 +11,7 @@ from django.contrib.auth.decorators import login_required
 from django.contrib.auth.forms import SetPasswordForm
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import connection, transaction
-from django.db.models import Count, F, Max, OuterRef, Q, Subquery, Sum, Value
+from django.db.models import Count, Exists, F, Max, OuterRef, Q, Subquery, Sum, Value
 from django.db.models.functions import Coalesce, NullIf
 from django.forms.models import model_to_dict
 from django.http import Http404, HttpResponse, JsonResponse, StreamingHttpResponse
@@ -32,12 +32,13 @@ from .forms import (ATTENDANCE_SORT_CHOICES, AttendanceMonthForm, AttendanceFilt
                     STUDENT_IMPORT_HEADERS, STUDENT_IMPORT_COLUMNS, STUDENT_POLITICS_UPDATE_HEADERS,
                     ServiceGuideForm, ServiceGuideFilterForm, VideoFilterForm, VideoForm, VideoMetadataForm)
 from .models import (AttendanceBatch, Audit, Conversation, FAQ, InquiryCategory, Leave, LeaveAttachment, LeaveEvent, MonthlyAttendance,
-                     LoginGuard, Message, Notification, Policy, PolicyRevision,
+                     LoginGuard, Message, MessageAttachment, Notification, NotificationAttachment, Policy, PolicyAttachment, PolicyRevision,
                      Publication, ServiceGuide, GuideAttachment, StudentImportBatch, User, Video)
 from .services import (audit, confirm_attendance, confirm_student_accounts, parse_attendance,
                        prepare_student_account_import, transition_leave)
 from .leave_reports import filtered_leaves, leave_csv_rows
-from .uploads import GUIDE_FILE_TYPES, NOTIFICATION_FILE_TYPES, rollback_uploads
+from .regions import OVERSEAS
+from .uploads import GUIDE_FILE_TYPES, rollback_uploads
 
 
 def staff_only(view):
@@ -161,7 +162,8 @@ def dashboard(request):
 @login_required
 def notification_list(request):
     form = NotificationFilterForm(request.GET, user=request.user)
-    qs = Notification.objects.select_related("created_by")
+    qs = Notification.objects.select_related("created_by").annotate(
+        has_attachments=Exists(NotificationAttachment.objects.filter(notification_id=OuterRef("pk"))))
     if not request.user.is_staff:
         qs = qs.filter(status=Notification.Status.PUBLISHED)
     if form.is_valid():
@@ -191,12 +193,9 @@ def visible_notification(request, pk):
 @login_required
 def notification_detail(request, pk):
     item = visible_notification(request, pk)
-    extension = Path(item.attachment.name).suffix.lower() if item.attachment else ""
     from .analytics import detail_metrics
     return render(request, "portal/notification_detail.html", {"item": item, **detail_metrics(request, "notification", item),
-        "attachment_name": f"{item.title}{extension}", "attachment_extension": extension,
-        "attachment_is_pdf": extension == ".pdf",
-        "attachment_is_image": NOTIFICATION_FILE_TYPES.get(extension, "").startswith("image/")})
+        "attachments": item.attachments.all()})
 
 
 @staff_only
@@ -213,24 +212,35 @@ def notification_edit(request, pk=None):
                 item.status = Notification.Status.PUBLISHED
                 item.published_at = timezone.now()
             item.updated_by = request.user
-            uploads.save(item)
+            item.save()
+            item.attachments.filter(pk__in=[attachment.pk for attachment in form.cleaned_data.get("remove_attachments", [])]).delete()
+            for upload in form.cleaned_data["attachments"]:
+                uploads.save(NotificationAttachment(notification=item, file=upload, original_name=upload.name))
             audit(request.user, "更新通知" if pk else "发布通知", item)
             messages.success(request, "通知已更新并保持撤下状态，可确认后重新发布。" if item.status == Notification.Status.WITHDRAWN
                              else "通知已更新。" if pk else "通知已发布，学生可在相应类别下检索查看。")
             return redirect("notification_detail", pk=item.pk)
     return form_page(request, form, "修改 / 替换通知" if item else "发布通知", reverse("notification_list"),
-        "选择通知类别，填写正文或上传 Word、Excel、PDF、图片等附件（最多 20 MB）。已发布通知的修改立即生效；已撤下通知修改后仍保持撤下。",
+        "选择类别后，填写正文或上传附件。已发布通知的修改立即生效；已撤下通知修改后仍保持撤下。",
         "保存修改" if item else "发布通知")
 
 
 @staff_only
 @require_POST
 def notification_action(request, pk, action):
-    if action not in {"publish", "withdraw"}:
+    if action not in {"publish", "withdraw", "delete"}:
         raise Http404
-    target = Notification.Status.PUBLISHED if action == "publish" else Notification.Status.WITHDRAWN
     with transaction.atomic():
         item = get_object_or_404(Notification.objects.select_for_update(), pk=pk)
+        if action == "delete":
+            if item.status != Notification.Status.WITHDRAWN:
+                raise Http404
+            audit(request.user, "删除通知", item)
+            item.delete()
+            messages.success(request, "通知已删除。")
+            return redirect("notification_list")
+
+        target = Notification.Status.PUBLISHED if action == "publish" else Notification.Status.WITHDRAWN
         if item.status == target:
             messages.info(request, "该通知已经处于所选状态。")
         else:
@@ -247,15 +257,18 @@ def notification_action(request, pk, action):
 @login_required
 @require_safe
 @xframe_options_sameorigin
-def notification_file(request, pk):
+def notification_file(request, pk, attachment_pk=None):
     item = visible_notification(request, pk)
-    extension = Path(item.attachment.name).suffix.lower() if item.attachment else ""
-    content_type = NOTIFICATION_FILE_TYPES.get(extension)
-    if not content_type:
+    return send_publication_attachment(request, item, attachment_pk)
+
+
+def send_publication_attachment(request, owner, attachment_pk):
+    # 旧的单文件链接继续指向第一个附件。
+    attachment = get_object_or_404(owner.attachments, pk=attachment_pk) if attachment_pk is not None else owner.attachments.first()
+    if attachment is None:
         raise Http404
-    previewable = extension == ".pdf" or content_type.startswith("image/")
-    return send_private_file(request, item.attachment, content_type, f"{item.title}{extension}",
-                             download=not previewable or request.GET.get("download") == "1")
+    download = not (attachment.is_pdf or attachment.is_image) or request.GET.get("download") == "1"
+    return send_private_file(request, attachment.file, attachment.content_type, attachment.original_name, download=download)
 
 
 @login_required
@@ -310,7 +323,7 @@ def policy_detail(request, pk):
         raise Http404
     from .analytics import detail_metrics
     return render(request, "portal/policy_detail.html", {**detail_metrics(request, "policy", item), "item": item, "revision": revision, "draft": draft,
-        "versions": item.revisions.all() if request.user.is_staff else []})
+        "attachments": revision.attachments.all(), "versions": item.revisions.all() if request.user.is_staff else []})
 
 
 @staff_only
@@ -318,6 +331,7 @@ def policy_edit(request, pk=None):
     with rollback_uploads() as uploads, transaction.atomic():
         item = get_object_or_404(Policy.objects.select_for_update(), pk=pk) if pk else None
         revision = item.revisions.filter(is_draft=True).first() if item else None
+        source = None
         if revision is None:
             source = (item.published_revision or item.revisions.first()) if item else None
             values = {f: getattr(source, f) for f in PolicyForm.Meta.fields} if source else {}
@@ -326,20 +340,30 @@ def policy_edit(request, pk=None):
                 revision.number = (item.revisions.aggregate(n=Max("number"))["n"] or 0) + 1
         category = request.GET.get("category", "")
         initial = {"category": category if category in PolicyRevision.Category.values else ""} if not item else {}
-        form = PolicyForm(request.POST or None, request.FILES or None, instance=revision, initial=initial)
+        form = PolicyForm(request.POST or None, request.FILES or None, instance=revision, initial=initial, attachment_owner=source)
         if request.method == "POST" and form.is_valid():
             if not item:
                 item = Policy.objects.create(created_by=request.user)
             revision = form.save(commit=False)
             revision.policy = item
             revision.is_draft = True
-            uploads.save(revision)
+            revision.save()
+            removed = {attachment.pk for attachment in form.cleaned_data.get("remove_attachments", [])}
+            if source:
+                PolicyAttachment.objects.bulk_create([
+                    PolicyAttachment(revision=revision, file=attachment.file.name, original_name=attachment.original_name)
+                    for attachment in form.existing_attachments if attachment.pk not in removed
+                ])
+            else:
+                revision.attachments.filter(pk__in=removed).delete()
+            for upload in form.cleaned_data["attachments"]:
+                uploads.save(PolicyAttachment(revision=revision, file=upload, original_name=upload.name))
             item.save(update_fields=["updated_at"])
             audit(request.user, "保存制度草稿", revision)
             messages.success(request, "草稿已保存。请预览并确认发布，学生暂时看不到本次修改。")
             return redirect("policy_detail", pk=item.pk)
     return form_page(request, form, "编辑制度草稿" if item else "新增规章制度", reverse("policy_list"),
-                     "已发布版本在新草稿确认发布前继续有效。PDF 附件上限 20 MB。", "保存草稿并预览")
+                     "已发布版本在新草稿确认发布前继续有效。编辑草稿可追加附件，也可勾选移除原有附件。", "保存草稿并预览")
 
 
 @staff_only
@@ -369,11 +393,11 @@ def policy_action(request, pk, action):
 @login_required
 @require_safe
 @xframe_options_sameorigin
-def policy_file(request, pk):
+def policy_file(request, pk, attachment_pk=None):
     revision = get_object_or_404(PolicyRevision.objects.select_related("policy"), pk=pk)
     if not request.user.is_staff and not (revision.policy.status == Publication.PUBLISHED and revision.policy.published_revision_id == revision.pk):
         raise Http404
-    return send_private_file(request, revision.attachment, "application/pdf", f"{revision.title}.pdf", request.GET.get("download") == "1")
+    return send_publication_attachment(request, revision, attachment_pk)
 
 
 @login_required
@@ -408,14 +432,21 @@ def leave_create(request):
     if source := query_id(request, "from"):
         previous = get_object_or_404(Leave, pk=source, student=request.user, status=Leave.Status.REJECTED)
         initial = model_to_dict(previous, fields=LeaveForm.Meta.fields)
-    form = LeaveForm(request.POST if request.method == "POST" else None, request.FILES, initial=initial, user=request.user)
+        if previous.province == OVERSEAS:
+            initial["destination_detail"] = previous.destination.removeprefix(OVERSEAS).strip()
+    form = LeaveForm(request.POST if request.method == "POST" else None, request.FILES or None, initial=initial, user=request.user)
     if request.method == "POST" and form.is_valid():
         with rollback_uploads() as uploads, transaction.atomic():
             item = form.save(commit=False)
             item.student = request.user
             item.student_name = form.cleaned_data["account_name"]
             item.student_number = form.cleaned_data["account_number"]
-            item.destination = f"{item.province} {item.city}"
+            destination = [item.province]
+            if item.city != item.province:
+                destination.append(item.city)
+            if item.province == OVERSEAS:
+                destination.append(form.cleaned_data["destination_detail"])
+            item.destination = " ".join(destination)
             item.previous = previous
             item.save()
             for upload in form.cleaned_data["attachments"]:
@@ -475,6 +506,15 @@ def support_home(request):
 def faq_list(request):
     form = FAQFilterForm(request.GET, user=request.user)
     qs = FAQ.objects.all()
+    status_tabs = []
+    selected_status = request.GET.get("status") or Publication.PUBLISHED
+    if request.user.is_staff:
+        params = request.GET.copy()
+        params.pop("page", None)
+        for value, label in form.fields["status"].choices:
+            params["status"] = value
+            status_tabs.append({"label": label, "active": value == selected_status,
+                                "url": reverse("faq_list") + "?" + params.urlencode()})
     if not request.user.is_staff:
         qs = qs.filter(status=Publication.PUBLISHED)
     if form.is_valid():
@@ -483,13 +523,14 @@ def faq_list(request):
             qs = qs.filter(Q(question__icontains=data["q"]) | Q(answer__icontains=data["q"]))
         if data["category"]:
             qs = qs.filter(category=data["category"])
-        if data.get("status"):
-            qs = qs.filter(status=data["status"])
+        if request.user.is_staff:
+            qs = qs.filter(status=selected_status)
     else:
         qs = qs.none()
     selected = request.GET.get("category", "")
     pagination = content_page(request, qs, page_context(request, qs), "faq")
-    return render(request, "portal/faq_list.html", {**pagination, "filter_form": form,
+    return render(request, "portal/faq_list.html", {**pagination, "filter_form": form, "status_tabs": status_tabs,
+        "selected_status": selected_status if selected_status in Publication.values else "",
         "category_tabs": category_tabs(request, InquiryCategory.choices, "faq_list", "全部类别"),
         "selected_category": selected if selected in InquiryCategory.values else ""})
 
@@ -546,6 +587,11 @@ def faq_action(request, pk, action):
             item.delete()
             messages.success(request, "已取消该问答草稿。")
             return redirect("faq_list")
+        elif action == "delete" and item.status == Publication.WITHDRAWN:
+            audit(request.user, "删除已撤回问答", item)
+            item.delete()
+            messages.success(request, "已删除撤回的问答。")
+            return redirect(reverse("faq_list") + "?status=withdrawn")
         else:
             raise Http404
         item.save(update_fields=["status", "updated_at"])
@@ -554,12 +600,15 @@ def faq_action(request, pk, action):
         return redirect("faq_detail", pk=pk)
 
 
+def visible_conversations(user):
+    qs = Conversation.objects.all()
+    return qs if user.is_staff else qs.filter(student=user)
+
+
 @login_required
 def consultation_list(request):
     form = ConsultationFilterForm(request.GET)
-    qs = Conversation.objects.select_related("student", "matter")
-    if not request.user.is_staff:
-        qs = qs.filter(student=request.user)
+    qs = visible_conversations(request.user).select_related("student", "matter")
     if form.is_valid():
         data = form.cleaned_data
         if data["waiting"]:
@@ -577,17 +626,24 @@ def consultation_list(request):
         "selected_category": selected if selected in InquiryCategory.values else ""})
 
 
+def save_consultation_message(uploads, conversation, author, form):
+    message = Message.objects.create(conversation=conversation, author=author, body=form.cleaned_data["body"])
+    for upload in form.cleaned_data["attachments"]:
+        uploads.save(MessageAttachment(message=message, file=upload, original_name=upload.name))
+    return message
+
+
 @student_only
 def consultation_create(request):
     if request.GET.get("matter"):
         raise Http404
     category = request.GET.get("category")
     initial = {"category": category} if category in InquiryCategory.values else {}
-    form = ConversationForm(request.POST or None, initial=initial)
+    form = ConversationForm(request.POST if request.method == "POST" else None, request.FILES or None, initial=initial)
     if request.method == "POST" and form.is_valid():
-        with transaction.atomic():
+        with rollback_uploads() as uploads, transaction.atomic():
             item = Conversation.objects.create(student=request.user, subject=form.cleaned_data["subject"], category=form.cleaned_data["category"])
-            message = Message.objects.create(conversation=item, author=request.user, body=form.cleaned_data["body"])
+            message = save_consultation_message(uploads, item, request.user, form)
             from .inbox import deliver
             deliver('consultation', item, request.user, f'message:{message.pk}',
                 f'新咨询：{item.subject}', to_admins=True)
@@ -599,21 +655,16 @@ def consultation_create(request):
 
 @login_required
 def consultation_detail(request, pk):
-    qs = Conversation.objects.select_related("student", "matter")
-    if not request.user.is_staff:
-        qs = qs.filter(student=request.user)
-    item = get_object_or_404(qs, pk=pk)
+    qs = visible_conversations(request.user)
+    item = get_object_or_404(qs.select_related("student", "matter"), pk=pk)
     from .inbox import topic_context
     read_context = topic_context(request.user, 'consultation', item.pk)
-    form = MessageForm(request.POST or None)
+    form = MessageForm(request.POST if request.method == "POST" else None, request.FILES or None)
     if request.method == "POST" and form.is_valid():
-        with transaction.atomic():
-            locked = Conversation.objects.select_for_update()
-            if not request.user.is_staff:
-                locked = locked.filter(student=request.user)
-            item = get_object_or_404(locked, pk=pk)
+        with rollback_uploads() as uploads, transaction.atomic():
+            item = get_object_or_404(qs.select_for_update(), pk=pk)
             is_followup = not request.user.is_staff and item.messages.filter(author__is_staff=True).exists()
-            message = Message.objects.create(conversation=item, author=request.user, body=form.cleaned_data["body"])
+            message = save_consultation_message(uploads, item, request.user, form)
             item.awaiting_reply = not request.user.is_staff
             item.save(update_fields=["awaiting_reply", "updated_at"])
             from .inbox import deliver
@@ -623,13 +674,23 @@ def consultation_detail(request, pk):
         messages.success(request, "回复已发送。" if request.user.is_staff else
             "追问 / 补充内容已发送，等待管理员回复。" if is_followup else "补充内容已发送，等待管理员回复。")
         return redirect("consultation_detail", pk=pk)
-    thread = list(item.messages.select_related("author"))
+    thread = list(item.messages.select_related("author").prefetch_related("attachments"))
     has_admin_reply = any(message.author.is_staff for message in thread)
     form.fields["body"].label = "回复内容" if request.user.is_staff else "追问 / 补充说明" if has_admin_reply else "补充说明"
     form.fields["body"].widget.attrs["placeholder"] = ("请针对学生的问题填写回复。" if request.user.is_staff else
         "请围绕本次咨询继续追问，补充需要说明的情况。" if has_admin_reply else "如有需要说明的情况，可在这里补充。")
     return render(request, "portal/consultation_detail.html", {"item": item, "form": form,
                   "thread": thread, "has_admin_reply": has_admin_reply, "can_curate": request.user.is_staff and has_admin_reply, **read_context})
+
+
+@login_required
+@require_safe
+def consultation_file(request, pk, attachment_pk):
+    item = get_object_or_404(visible_conversations(request.user), pk=pk)
+    attachment = get_object_or_404(MessageAttachment, pk=attachment_pk, message__conversation=item)
+    image_type = attachment.image_type
+    return send_private_file(request, attachment.file, image_type or "application/octet-stream",
+                             attachment.original_name, download=not image_type or request.GET.get("download") == "1")
 
 
 @login_required
@@ -903,13 +964,13 @@ def _save_student_preview(actor, rows, mode):
     return reverse("account_preview", args=[batch.pk])
 
 
-def _student_preview_events(actor, total, chunks):
+def _student_preview_events(actor, total, chunks, mode):
     rows = []
     yield json.dumps({"completed": 0, "total": total}) + "\n"
     for chunk in chunks:
         rows.extend(chunk)
         yield json.dumps({"completed": len(rows), "total": total}) + "\n"
-    yield json.dumps({"preview": _save_student_preview(actor, rows, "create")}) + "\n"
+    yield json.dumps({"preview": _save_student_preview(actor, rows, mode)}) + "\n"
 
 
 @staff_only
@@ -923,8 +984,8 @@ def account_upload(request):
         except ValidationError as exc:
             form.add_error("file", exc)
         else:
-            if stream and mode == "create":
-                response = StreamingHttpResponse(_student_preview_events(request.user, total, chunks),
+            if stream:
+                response = StreamingHttpResponse(_student_preview_events(request.user, total, chunks, mode),
                                                  content_type="application/x-ndjson")
                 response["X-Accel-Buffering"] = "no"
                 return response
@@ -932,8 +993,8 @@ def account_upload(request):
             return redirect(_save_student_preview(request.user, rows, mode))
     if stream:
         return JsonResponse({"errors": [error for errors in form.errors.values() for error in errors]}, status=400)
-    return form_page(request, form, "批量导入学生信息", reverse("account_list"),
-        "新增模式创建账号；更新模式按学号定位，只修改 CSV 中保留的资料列。两种方式均先校验预览，再整批确认。",
+    return form_page(request, form, "批量导入 / 修改学生信息", reverse("account_list"),
+        "同一份名单可以同时新增和修改。上传后先核对逐行处理结果，再确认整个批次。",
         "校验并预览", template_download=reverse("account_template"),
         template_hint="新增时请填写学号、姓名、身份证号、在校状态和初始密码。所在班级、党支部、政治面貌和院系选填。学号列使用文本格式保留前导零，保存为 UTF-8 CSV。",
         student_import=True)
@@ -942,6 +1003,18 @@ def account_upload(request):
 @staff_only
 def account_preview(request, pk):
     batch = get_object_or_404(StudentImportBatch, pk=pk, uploaded_by=request.user)
+    counts = {"create": 0, "update": 0, "keep": 0}
+
+    def row_operation(row):
+        if batch.mode != "merge":
+            return batch.mode
+        if "student_id" not in row:
+            return "create"
+        return "update" if row.get("update_fields") else "keep"
+
+    if batch.mode == "merge":
+        for row in batch.payload:
+            counts[row_operation(row)] += 1
     if request.method == "POST":
         action = request.POST.get("action")
         if action == "cancel":
@@ -952,7 +1025,7 @@ def account_preview(request, pk):
                 else:
                     audit(request.user, "取消学生账号导入", batch)
                     batch.delete()
-                    messages.info(request, "已取消本次导入，没有创建账号。")
+                    messages.info(request, "已取消本次导入，学生信息未修改。")
                     return redirect("account_list")
         elif action == "confirm":
             try:
@@ -962,7 +1035,15 @@ def account_preview(request, pk):
                 if not StudentImportBatch.objects.filter(pk=pk, uploaded_by=request.user).exists():
                     return redirect('account_list')
             else:
-                messages.success(request, f"已更新 {batch.row_count} 名学生资料，密码、权限和登录状态保持不变。" if batch.mode == "update" else f"已创建 {batch.row_count} 个学生账号，请线下告知各学生的初始密码。")
+                if batch.mode == "merge":
+                    notice = f"处理完成。新增 {counts['create']} 人，修改 {counts['update']} 人，保留原资料 {counts['keep']} 人。"
+                    if counts["create"]:
+                        notice += "请线下告知新学生初始密码。"
+                elif batch.mode == "update":
+                    notice = f"已更新 {batch.row_count} 名学生资料，密码、权限和登录状态保持不变。"
+                else:
+                    notice = f"已创建 {batch.row_count} 个学生账号，请线下告知各学生的初始密码。"
+                messages.success(request, notice)
                 return redirect("account_list")
         else:
             messages.error(request, "请选择确认导入或取消导入。")
@@ -970,7 +1051,16 @@ def account_preview(request, pk):
     context = page_context(request, batch.payload, per_page=100)
     update_fields = batch.payload[0].get("update_fields", list(STUDENT_IMPORT_COLUMNS.values())[1:]) if batch.payload and batch.mode == "update" else []
     update_labels = "、".join(header for header, field in STUDENT_IMPORT_COLUMNS.items() if field in update_fields)
-    return render(request, "portal/account_preview.html", {**context, "batch": batch, "rows": [{**row, "masked_id_number": row["id_number"][:6] + "********" + row["id_number"][-4:] if row.get("id_number") else "待补全", "political_label": dict(User.Politics.choices).get(row.get("political_status", ""), "未填写"), "enrollment_label": dict(User.EnrollmentStatus.choices).get(row.get("enrollment_status", ""), "待补全")} for row in context["page_obj"]],
+    rows = []
+    for row in context["page_obj"]:
+        number = row.get("id_number", "")
+        fields = row.get("update_fields", [])
+        rows.append({**row, "operation": row_operation(row),
+            "update_labels": "、".join(header for header, field in STUDENT_IMPORT_COLUMNS.items() if field in fields),
+            "masked_id_number": number[:6] + "********" + number[-4:] if number else "待补全",
+            "political_label": dict(User.Politics.choices).get(row.get("political_status", ""), "未填写"),
+            "enrollment_label": dict(User.EnrollmentStatus.choices).get(row.get("enrollment_status", ""), "待补全")})
+    return render(request, "portal/account_preview.html", {**context, "batch": batch, "rows": rows, "counts": counts,
         "expired": batch.created_at < timezone.now() - timedelta(days=1), "update_labels": update_labels})
 
 

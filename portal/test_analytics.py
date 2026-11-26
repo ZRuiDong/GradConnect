@@ -205,12 +205,18 @@ class StudentAnalyticsTests(TestCase):
         month = timezone.localdate(NOW).replace(day=1)
         StudentDailyActivity.objects.bulk_create([StudentDailyActivity(student=self.student, day=month.replace(day=day)) for day in [1, 2, 3, 18]])
         ContentVisitDaily.objects.create(student=self.student, kind='faq', object_id=self.faq.pk, day=month, views=7)
+        ContentVisitDaily.objects.create(student=self.student, kind='faq', object_id=self.faq.pk, day=month.replace(month=10), views=2)
         self.client.force_login(self.admin)
-        response = self.client.get(reverse('account_detail', args=[self.student.pk]), {'month': '2026-11'})
+        response = self.client.get(reverse('account_detail', args=[self.student.pk]), {'year': 2026, 'month_number': 11})
         data = response.context['student_activity']
         self.assertEqual((data['days'], data['elapsed'], data['rate'], data['label'], data['clicks']), (4, 18, 22.2, '低活跃', 7))
         self.assertEqual(sum(day['active'] for day in data['calendar']), 4)
         self.assertEqual(sum(day['future'] for day in data['calendar']), 12)
+        heatmap = {cell['date']: cell for cell in data['heatmap']['cells'] if cell}
+        self.assertEqual(len(heatmap), 365)
+        self.assertEqual(heatmap[month.replace(month=10)]['level'], 2)
+        self.assertEqual(heatmap[month]['level'], 3)
+        self.assertTrue(heatmap[month.replace(day=19)]['future'])
         self.assertContains(response, '月度活跃情况')
         self.assertContains(response, 'data-student-presence')
         self.client.force_login(self.other)
@@ -226,6 +232,9 @@ class StudentAnalyticsTests(TestCase):
             response = self.client.get(path, {'month': month})
             self.assertFalse(response.context['student_activity']['valid'])
             self.assertContains(response, 'notice error')
+        response = self.client.get(path, {'year': 2026, 'month_number': 12})
+        self.assertFalse(response.context['student_activity']['valid'])
+        self.assertContains(response, 'notice error')
 
     def test_click_failure_rolls_back_without_breaking_content(self):
         original = ContentVisitDaily.objects.filter

@@ -77,6 +77,31 @@ class StudentRosterTests(TestCase):
     def tenure(self, name, start, end):
         return CadreTenure.objects.create(student=self.student, position=name, starts_on=start, ends_on=end)
 
+    def test_archive_roster_template_preview_and_confirmation(self):
+        download = self.client.get(reverse("roster_template", args=["archive"]))
+        template = openpyxl.load_workbook(io.BytesIO(b"".join(download.streaming_content)))
+        self.assertEqual(list(template.active.values), [("学号", "姓名")])
+        self.assertEqual(template.active.column_dimensions["A"].number_format, "@")
+        template.active.append([self.student.username, self.student.full_name])
+        output = io.BytesIO()
+        template.save(output)
+        template.close()
+        response = self.client.post(reverse("roster_upload", args=["archive"]),
+            {"file": SimpleUploadedFile("归档名单.xlsx", output.getvalue())})
+        self.assertEqual(response.status_code, 302)
+        self.assertContains(self.client.get(response.url), "归档并停用")
+        logged_in = Client()
+        logged_in.force_login(self.student)
+        self.assertTrue(User.objects.get(pk=self.student.pk).is_active)
+        result = self.client.post(response.url, {"action": "confirm"}, follow=True)
+        self.assertContains(result, "已归档并停用 1 名学生")
+        self.student.refresh_from_db()
+        self.assertEqual(self.student.enrollment_status, User.EnrollmentStatus.ENROLLED)
+        self.assertTrue(self.student.is_archived)
+        self.assertFalse(self.student.is_active)
+        self.assertEqual(logged_in.get(reverse("dashboard")).status_code, 302)
+        self.assertTrue(User.objects.get(pk=self.other.pk).is_active)
+
     def test_status_replaces_graduation_month_in_forms_list_and_filters(self):
         self.assertEqual(self.student.enrollment_status, "enrolled")
         self.assertNotIn("graduation_month", StudentCreationForm().fields)
@@ -86,7 +111,10 @@ class StudentRosterTests(TestCase):
             response = self.client.get(reverse("account_list"), {"enrollment_status": status})
             self.assertEqual(list(response.context["page_obj"]), [expected])
             self.assertNotContains(response, "毕业年月")
-            self.assertContains(response, "批量修改毕业学生")
+            self.assertContains(response, "批量导入 / 修改")
+            self.assertContains(response, "批量归档")
+            self.assertNotContains(response, "更多操作")
+            self.assertNotContains(response, reverse("roster_upload", args=["graduate"]))
         self.student.refresh_from_db()
         self.assertEqual(self.student.graduation_month, date(2025, 6, 1))
 
@@ -308,7 +336,8 @@ class StudentRosterTests(TestCase):
 
     def test_legacy_xls_lists_and_typed_dates_are_read_correctly(self):
         for kind in HEADERS:
-            raw = (Path(settings.BASE_DIR) / "portal" / "fixtures" / f"test-student-{kind}.xls").read_bytes()
+            fixture = "graduate" if kind == "archive" else kind
+            raw = (Path(settings.BASE_DIR) / "portal" / "fixtures" / f"test-student-{fixture}.xls").read_bytes()
             payload = parse_roster(SimpleUploadedFile("legacy.xls", raw), kind)
             self.assertEqual((payload[0]["username"], payload[0]["name"]), (self.student.username, self.student.full_name))
             if kind == "tenure":

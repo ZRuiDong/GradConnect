@@ -41,8 +41,8 @@ GUIDE_FILE_TYPES = {
     ".xls": "application/vnd.ms-excel",
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 }
-GUIDE_MAX_ATTACHMENTS = 10
-GUIDE_MAX_FILE_BYTES = 20 * 1024 * 1024
+MAX_ATTACHMENTS = 10
+MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 REGISTRATION_FILE_TYPES = {**GUIDE_FILE_TYPES, ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 NOTIFICATION_FILE_TYPES = {
     **REGISTRATION_FILE_TYPES,
@@ -55,14 +55,13 @@ NOTIFICATION_FILE_TYPES = {
     ".csv": "text/csv",
     ".zip": "application/zip",
 }
-NOTIFICATION_MAX_FILE_BYTES = 20 * 1024 * 1024
 
 
 def validate_notification_upload(upload):
     extension = Path(upload.name).suffix.lower()
     if extension not in NOTIFICATION_FILE_TYPES:
         raise ValidationError("通知附件支持 Word、Excel、PDF、JPG/PNG/GIF/WebP/BMP 图片、PPT、TXT、CSV 或 ZIP 文件。")
-    if not upload.size or upload.size > NOTIFICATION_MAX_FILE_BYTES:
+    if not upload.size or upload.size > MAX_ATTACHMENT_BYTES:
         raise ValidationError("通知附件不能为空，且不能超过 20 MB。")
     if extension in REGISTRATION_FILE_TYPES:
         return validate_registration_upload(upload)
@@ -103,8 +102,15 @@ def validate_notification_upload(upload):
 
 
 def validate_application_file_size(upload):
-    if upload.size > GUIDE_MAX_FILE_BYTES:
+    if upload.size > MAX_ATTACHMENT_BYTES:
         raise ValidationError("每个附件不能超过 20 MB。")
+
+
+def validate_previewable_upload(upload):
+    validate_application_file_size(upload)
+    content_type = NOTIFICATION_FILE_TYPES.get(Path(upload.name).suffix.lower(), "")
+    if content_type == "application/pdf" or content_type.startswith("image/"):
+        validate_notification_upload(upload)
 
 
 def validate_registration_upload(upload):
@@ -128,8 +134,7 @@ def validate_guide_upload(upload):
     extension = Path(upload.name).suffix.lower()
     if extension not in GUIDE_FILE_TYPES:
         raise ValidationError("附件仅支持 Excel（xls、xlsx）、Word（doc、docx）或 PDF。")
-    if upload.size > GUIDE_MAX_FILE_BYTES:
-        raise ValidationError("每个附件不能超过 20 MB。")
+    validate_application_file_size(upload)
     try:
         upload.seek(0)
         head = upload.read(8)

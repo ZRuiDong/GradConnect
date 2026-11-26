@@ -17,7 +17,7 @@ from django.db import models, transaction
 from django.db.models.deletion import ProtectedError
 from django.utils import timezone
 from .models import (AttendanceBatch, Audit, CadreTenure, Conversation, FAQ, GuideAttachment, InquiryCategory,
-    Leave, LeaveEvent, Message, MonthlyAttendance, Notification, Policy, PolicyRevision, Publication,
+    Leave, LeaveEvent, Message, MonthlyAttendance, Notification, NotificationAttachment, Policy, PolicyAttachment, PolicyRevision, Publication,
     Registration, RegistrationAttachment, RegistrationEvent, ServiceGuide, StudentImportBatch,
     StudentRosterBatch, User, Video, StudentDailyActivity, ContentVisitDaily)
 from .student_state import student_edit_digest, student_profile_digest
@@ -213,19 +213,22 @@ def seed_dataset(count=1500, as_of=None, progress=lambda value: None):
                     role(user, "测试往届委员", as_of-timedelta(days=400), as_of-timedelta(days=200))
                     role(user, "测试下届委员", as_of+timedelta(days=30))
             _create(CadreTenure, tenures)
-            notices, notice_dates = [], []
+            notices, notice_dates, notice_files = [], [], []
             formats = [None,"sample.pdf","sample.docx","graduate-list.xlsx","sample.png","sample.jpg","sample.gif","sample.webp","sample.bmp","sample.txt","sample.csv","fixture-bundle.zip","legacy.xls","sample.doc"]
             for category, label in Notification.Category.choices:
                 for index in range(18):
                     filename = formats[index%len(formats)]
                     notices.append(Notification(title=f"{PREFIX}{label}通知{index+1:02}", category=category,
                         summary="虚构通知，用于分类、关键词、附件和分页测试。", body=(f"{PREFIX}{label}事项说明\n请按测试流程核对材料。\n联系人：测试老师；邮箱qa@example.invalid。" if index%4 else ""),
-                        attachment=asset(filename) if filename else "", status="withdrawn" if index>=14 else "published", created_by=main, updated_by=other,
+                        status="withdrawn" if index>=14 else "published", created_by=main, updated_by=other,
                         published_at=anchor-timedelta(days=index*3)))
+                    if filename:
+                        notice_files.append(NotificationAttachment(notification=notices[-1], file=asset(filename), original_name=filename))
                     if not notices[-1].body and not filename:
                         notices[-1].body=PREFIX+"纯正文通知，正文与附件至少保留一项。"
                     notice_dates.append(anchor-timedelta(days=index*3))
             _create(Notification, notices, notice_dates)
+            _create(NotificationAttachment, notice_files)
             guides, guide_dates = [], []
             for category, label in ServiceGuide.Category.choices:
                 for index in range(16):
@@ -247,13 +250,16 @@ def seed_dataset(count=1500, as_of=None, progress=lambda value: None):
                     policy=Policy.objects.create(created_by=main, status=["published","published","published","draft","withdrawn","published"][index])
                     old=PolicyRevision.objects.create(policy=policy, number=1, title=f"{PREFIX}{label}制度{index+1:02}", category=category,
                         summary="虚构制度，用于发布版本、草稿隔离和附件访问测试。", body=f"{PREFIX}{label}制度正文\n适用范围、材料要求、办理程序均为测试内容。",
-                        attachment=asset("sample.pdf") if index%2 == 0 else "", is_draft=index == 3)
+                        is_draft=index == 3)
+                    if index % 2 == 0:
+                        old.attachments.create(file=asset("sample.pdf"), original_name="sample.pdf")
                     if index != 3:
                         policy.published_revision=old
                         policy.save(update_fields=["published_revision"])
                     if index in [0,1,5]:
-                        PolicyRevision.objects.create(policy=policy, number=2, title=f"{PREFIX}{label}制度{index+1:02}待发布修改", category="other" if category != "other" else "daily",
-                            body=PREFIX+"未发布草稿口令QA-DRAFT-ONLY，学生不应看到。", attachment=asset("sample.pdf"), is_draft=True)
+                        draft = PolicyRevision.objects.create(policy=policy, number=2, title=f"{PREFIX}{label}制度{index+1:02}待发布修改", category="other" if category != "other" else "daily",
+                            body=PREFIX+"未发布草稿口令QA-DRAFT-ONLY，学生不应看到。", is_draft=True)
+                        draft.attachments.create(file=asset("sample.pdf"), original_name="sample.pdf")
                     policies.append(policy)
             videos=[]
             for category, label in Video.Category.choices:

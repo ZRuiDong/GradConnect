@@ -20,6 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from zipfile import ZipFile
+import openpyxl
 
 PROJECT = Path(__file__).resolve().parent.parent
 TEST_PASSWORD = "LocalTest!Maple2026"
@@ -61,11 +62,12 @@ class BrowserClient:
         status, path, body = self.post("/login/", {"username": username, "password": password})
         if path == '/password/':
             personal = 'Personal!Cedar9842'
+            assert json.loads(self.post('/password/rules/', {'candidate': personal})[2]) == {"failed": []}
             status, path, body = self.post('/password/', {'old_password': password,
                 'new_password1': personal, 'new_password2': personal})
-            assert status == 200 and path == '/password/done/', '首次登录修改临时密码失败'
+            assert status == 200 and path == '/login/' and '请使用新密码重新登录' in body.decode(), '强制改密后未返回登录页'
             self.personal_passwords[username] = personal
-            status, path, body = self.get('/')
+            status, path, body = self.post('/login/', {'username': username, 'password': personal})
         assert status == 200 and path == "/", "测试账号登录失败"
         return body.decode()
 
@@ -233,8 +235,8 @@ def main():
 
                 student.get("/leaves/new/")
                 fields = {"kind": "personal", "starts_at": "2026-11-10T08:00", "ends_at": "2026-11-11T17:00",
-                          "reason": "HTTP范围内请假", "province": "浙江省", "city": "杭州市", "tutor_signature": "no", "contact": "013800000000"}
-                assert "请至少上传一份请假佐证材料" in student.post("/leaves/new/", fields)[2].decode()
+                          "reason": "HTTP范围内请假", "province": "浙江省", "city": "杭州市", "tutor_signature": "no", "contact": "0571-12345678"}
+                assert "请假必须要上传请假单" in student.post("/leaves/new/", fields)[2].decode()
                 evidence = [("attachments", "evidence.bin", b"HTTP leave evidence", "application/octet-stream")]
                 assert student.multipart("/leaves/new/", fields, evidence)[0] == 200
                 item = Leave.objects.get(reason="HTTP范围内请假")
@@ -304,7 +306,7 @@ def main():
                 office_files[".png"] = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6ZAAAAABJRU5ErkJggg==")
                 for extension, content in office_files.items():
                     response = admin.multipart("/notifications/new/", {**notification_fields, "title": notification_fields["title"] + extension},
-                        [("attachment", "通知附件" + extension, content, "application/octet-stream")])
+                        [("attachments", "通知附件" + extension, content, "application/octet-stream")])
                     assert response[0] == 200 and response[1].startswith("/notifications/") and response[1] != "/notifications/new/"
                     attachment_url = response[1] + "file/"
                     detail = student.get(response[1])[2].decode()
@@ -317,8 +319,9 @@ def main():
                 attachment_notice_url = response[1]
                 assert admin.post(attachment_notice_url + "actions/withdraw/", {})[0] == 200
                 assert student.get(attachment_notice_url + "file/")[0] == 404
-                response = admin.multipart(attachment_notice_url + "edit/", {**notification_fields, "body": "已替换为Word"},
-                    [("attachment", "替换附件.docx", office_files[".docx"], "application/octet-stream")])
+                original_id = Notification.objects.get(pk=int(attachment_notice_url.split("/")[-2])).attachments.get().pk
+                response = admin.multipart(attachment_notice_url + "edit/", {**notification_fields, "body": "已替换为Word", "remove_attachments": original_id},
+                    [("attachments", "替换附件.docx", office_files[".docx"], "application/octet-stream")])
                 assert response[0] == 200
                 assert student.get(attachment_notice_url + "file/")[0] == 404
                 assert admin.post(attachment_notice_url + "actions/publish/", {})[0] == 200
@@ -327,7 +330,7 @@ def main():
                 passed("图片通知撤下、撤下时换成Word并重新发布后，文件访问和页面展示同步更新")
                 before_notices = Notification.objects.count()
                 response = admin.multipart("/notifications/new/", notification_fields,
-                    [("attachment", "伪装附件.png", b"not an image", "image/png")])
+                    [("attachments", "伪装附件.png", b"not an image", "image/png")])
                 assert response[1] == "/notifications/new/" and "图片内容与所选格式不符" in response[2].decode()
                 assert Notification.objects.count() == before_notices
                 passed("通知拒绝内容伪装的图片，未创建通知或保存附件")
@@ -385,7 +388,8 @@ def main():
                 second_student = BrowserClient(base, csrf_name)
                 second_student.login("http-student-two")
                 fields = {"starts_at": "2026-11-12T09:00", "ends_at": "2026-12-12T18:00", "employer": "HTTP实习研究院",
-                          "position": "科研实习", "address": "浙江省杭州市西湖区示例路1号2栋301室", "contact": "13800000000",
+                          "position": "科研实习", "province": "浙江省", "city": "杭州市",
+                          "address": "西湖区示例路1号2栋301室", "contact": "13800000000",
                           "emergency_name": "HTTP紧急联系人", "emergency_contact": "13900000000"}
                 file = ("attachments", "application.png", b"\x89PNG\r\n\x1a\nHTTP test", "image/png")
                 response = student.multipart("/internships/new/", fields, [file])
@@ -412,20 +416,48 @@ def main():
                 assert "请补充导师签字" in student.get(f"/rentals/{rental.pk}/")[2].decode()
                 assert second_student.get(f"/rentals/{rental.pk}/")[0] == 404
                 passed("校外租房保存其他理由与宿舍号，驳回必须写原因且学生能查看")
+                for prefix, state, column, value, note in [
+                    ("internships", "approved", "实习单位", fields["employer"], "同意实习"),
+                    ("rentals", "rejected", "校内宿舍号", rental_fields["dorm_number"], "请补充导师签字"),
+                ]:
+                    url = f"/{prefix}/export/"
+                    assert student.get(url)[0] == 403
+                    status, _, data = admin.get(f"{url}?status={state}&q=00880001")
+                    assert status == 200
+                    workbook = openpyxl.load_workbook(io.BytesIO(data), read_only=True)
+                    rows = iter(workbook["申请明细"].values)
+                    for _ in range(4):
+                        next(rows)
+                    headings = next(rows)
+                    results = [dict(zip(headings, row)) for row in rows]
+                    workbook.close()
+                    assert len(results) == 1 and results[0][column] == value and results[0]["审核意见"] == note
+                passed("实习和租房导出真实 Excel，按状态和学号筛选并包含审核意见")
                 response = admin.get("/leaves/export/?start_date=2026-11-10&end_date=2026-11-11")
                 rows = list(csv.DictReader(io.StringIO(response[2].decode("utf-8-sig"))))
                 assert rows[0]["去往城市"] == "杭州市" and rows[0]["是否导师本人线下签字"] == "否：使用电子签名或代签，已征得导师同意"
                 passed("按日期实际导出包含省市、身份快照和导师签字选择")
-                assert student.post("/consultations/new/", {"category": "academic", "subject": "HTTP私人主题", "body": "HTTP私人身份信息"})[0] == 200
+                assert "新珈楼A301-D1/D3工位" in student.get("/consultations/new/")[2].decode()
+                photo = ("attachments", "consultation.png", office_files[".png"], "image/png")
+                assert student.multipart("/consultations/new/", {"category": "academic", "subject": "HTTP私人主题", "body": "HTTP私人身份信息"}, [photo])[0] == 200
                 consultation = Conversation.objects.get(subject="HTTP私人主题")
+                cid = consultation.pk
+                photo_id = consultation.messages.get().attachments.get().pk
+                photo_url = f"/consultations/{cid}/files/{photo_id}/"
+                assert admin.get(photo_url)[2] == photo[2]
+                assert second_student.get(photo_url)[0] == 404
                 assert "HTTP私人主题" in student.get("/consultations/?category=academic&q=私人")[2].decode()
                 assert "HTTP私人主题" not in second_student.get("/consultations/?category=academic")[2].decode()
                 assert second_student.get(f"/consultations/{consultation.pk}/")[0] == 404
-                assert admin.post(f"/consultations/{consultation.pk}/", {"body": "HTTP管理员答复"})[0] == 200
-                passed("分类私人咨询、本人检索和管理员一对一回复")
+                reply_file = ("attachments", "reply-document.txt", b"only for the student", "text/plain")
+                assert admin.multipart(f"/consultations/{cid}/", {"body": "HTTP管理员答复"}, [reply_file])[0] == 200
+                reply_id = consultation.messages.last().attachments.get().pk
+                assert student.get(f"/consultations/{cid}/files/{reply_id}/?download=1")[2] == reply_file[2]
+                passed("私人咨询的置顶提示、学生图片上传及管理员回复附件的实际下载")
                 response = admin.get(f"/faqs/new/?source={consultation.pk}")
                 assert 'value="academic" selected' in response[2].decode()
                 assert "HTTP管理员答复" in response[2].decode() and "HTTP私人身份信息" not in response[2].decode()
+                assert "reply-document.txt" not in response[2].decode()
                 assert admin.post(f"/faqs/new/?source={consultation.pk}", {"category": "academic", "question": "HTTP公开通用问题", "answer": "HTTP整理后的公开答案"})[0] == 200
                 faq = FAQ.objects.get(source=consultation)
                 assert faq.status == "draft" and second_student.get(f"/faqs/{faq.pk}/")[0] == 404
@@ -436,6 +468,13 @@ def main():
                 assert "HTTP整理后的公开答案" in response and "HTTP私人主题" not in response and "HTTP私人身份信息" not in response
                 assert second_student.get(f"/consultations/{consultation.pk}/")[0] == 404
                 passed("咨询整理带入分类并确认发布到官方问答，原始会话持续私密")
+                assert admin.post(f"/faqs/{faq.pk}/actions/withdraw/", {})[0] == 200
+                assert "HTTP公开通用问题" not in admin.get("/faqs/?status=published")[2].decode()
+                assert f"/faqs/{faq.pk}/actions/delete/" in admin.get("/faqs/?status=withdrawn")[2].decode()
+                assert second_student.post(f"/faqs/{faq.pk}/actions/delete/", {})[0] == 403
+                assert admin.post(f"/faqs/{faq.pk}/actions/delete/", {})[:2] == (200, "/faqs/")
+                assert admin.get(f"/faqs/{faq.pk}/")[0] == 404
+                passed("官方问答按发布状态管理，撤回后可由管理员删除")
 
                 response = admin.get("/attendance/template/")
                 assert response[0] == 200 and response[2].startswith(b"\xef\xbb\xbf")
@@ -623,7 +662,6 @@ def main():
                 from portal.test_rosters import excel_fixture
                 from django.utils import timezone
                 from datetime import timedelta
-                import openpyxl
                 for kind, headers in [("graduate", ["学号", "姓名"]), ("tenure", ["学号", "姓名", "任职职务", "开始日期", "结束日期"])]:
                     response = admin.get(f"/accounts/rosters/{kind}/template/")
                     assert response[0] == 200
@@ -689,7 +727,7 @@ def main():
 
                 fields = {"title": "HTTP学生纪律制度", "category": "discipline", "summary": "校园纪律要求", "body": "HTTP纪律制度正文"}
                 pdf = b"%PDF-1.4 category test"
-                response = admin.multipart("/policies/new/", fields, [("attachment", "discipline.pdf", pdf, "application/pdf")])
+                response = admin.multipart("/policies/new/", fields, [("attachments", "discipline.pdf", pdf, "application/pdf")])
                 assert response[0] == 200
                 policy = Policy.objects.get(revisions__title=fields["title"])
                 revision = policy.revisions.get()

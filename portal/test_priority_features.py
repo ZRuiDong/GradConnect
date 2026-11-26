@@ -9,7 +9,7 @@ from django.db import IntegrityError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
 from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
-from django.utils import timezone
+from django.utils import timezone, translation
 from .admin import TemporaryPasswordForm
 from .forms import StudentCreationForm
 from .inbox import deliver
@@ -43,7 +43,7 @@ class PriorityFeatureTests(TestCase):
 
     def application_data(self, **extra):
         return {'starts_at': '2026-11-10T08:00', 'ends_at': '2026-12-10T18:00', 'employer': '研究院',
-            'position': '研发实习生', 'address': '浙江省杭州市示例路1号301室', 'contact': '13800000000',
+            'position': '研发实习生', 'province': '浙江省', 'city': '杭州市', 'address': '示例路1号301室', 'contact': '13800000000',
             'emergency_name': '家长', 'emergency_contact': '13900000000', 'rental_reason': 'research',
             'has_dorm': 'yes', 'dorm_number': '3栋201',
             'attachments': SimpleUploadedFile('申请表.pdf', b'%PDF-1.4 test'), **extra}
@@ -204,23 +204,62 @@ class PriorityFeatureTests(TestCase):
 
     def test_forced_change_rejects_same_weak_wrong_and_mismatched_passwords(self):
         self.require_password()
-        for old, first, second in [(TEMP, TEMP, TEMP), (TEMP, '123', '123'), ('wrong', PERSONAL, PERSONAL), (TEMP, PERSONAL, 'mismatch')]:
-            response = self.client.post(reverse('password_change'), {'old_password': old, 'new_password1': first, 'new_password2': second})
-            self.assertEqual(response.status_code, 200)
-            self.student.refresh_from_db(); self.assertTrue(self.student.password_change_required)
-            self.assertTrue(self.student.check_password(TEMP))
+        cases = [
+            (TEMP, TEMP, TEMP, '新密码不能与当前密码相同'),
+            (TEMP, '123', '123', '新密码至少需要 10 个字符'),
+            (TEMP, '1234567890', '1234567890', '这个密码过于常用'),
+            (TEMP, '1234567890', '1234567890', '新密码不能只包含数字'),
+            (TEMP, self.student.username, self.student.username, '新密码与账号资料太相似'),
+            ('wrong', PERSONAL, PERSONAL, '旧密码不正确'),
+            (TEMP, PERSONAL, 'mismatch', '两次输入的新密码不一致'),
+            (TEMP, '', '', '请输入新密码'),
+        ]
+        with translation.override('en'):
+            for old, first, second, message in cases:
+                response = self.client.post(reverse('password_change'), {'old_password': old, 'new_password1': first, 'new_password2': second})
+                self.assertContains(response, message)
+                self.student.refresh_from_db()
+                self.assertTrue(self.student.password_change_required)
+                self.assertTrue(self.student.check_password(TEMP))
 
-    def test_successful_change_keeps_this_session_and_revokes_other_sessions(self):
+    def test_forced_change_redirects_to_login_and_revokes_all_old_sessions(self):
         self.require_password()
         other_session = Client(); other_session.force_login(User.objects.get(pk=self.student.pk))
-        self.assertRedirects(self.client.post(reverse('password_change'), {'old_password': TEMP, 'new_password1': PERSONAL,
-            'new_password2': PERSONAL}), reverse('password_change_done'))
+        response = self.client.post(reverse('password_change'), {'old_password': TEMP, 'new_password1': PERSONAL,
+            'new_password2': PERSONAL}, follow=True)
+        self.assertEqual(response.redirect_chain, [(reverse('login'), 302)])
+        self.assertContains(response, '密码已修改成功，请使用新密码重新登录。')
         self.student.refresh_from_db(); self.assertFalse(self.student.password_change_required)
         self.assertTrue(self.student.check_password(PERSONAL))
+        for client in (self.client, other_session):
+            self.assertRedirects(client.get(reverse('dashboard')), reverse('login') + '?next=/')
+        self.assertFalse(self.client.login(username=self.student.username, password=TEMP))
+        self.assertTrue(self.client.login(username=self.student.username, password=PERSONAL))
         self.assertEqual(self.client.get(reverse('dashboard')).status_code, 200)
-        self.assertEqual(other_session.get(reverse('dashboard')).status_code, 302)
-        self.assertFalse(Client().login(username=self.student.username, password=TEMP))
-        self.assertTrue(Client().login(username=self.student.username, password=PERSONAL))
+
+    def test_voluntary_change_continues_current_session(self):
+        response = self.client.post(reverse('password_change'), {'old_password': TEMP, 'new_password1': PERSONAL,
+            'new_password2': PERSONAL})
+        self.assertRedirects(response, reverse('password_change_done'))
+        self.assertEqual(self.client.get(reverse('dashboard')).status_code, 200)
+
+    def test_live_rules_validate_with_current_account_without_changing_password(self):
+        self.require_password()
+        url = reverse('password_rules')
+        self.assertEqual(self.client.get(url).status_code, 405)
+        self.assertEqual(Client().post(url, {'candidate': PERSONAL}).status_code, 302)
+        strict = Client(enforce_csrf_checks=True)
+        strict.force_login(self.student)
+        self.assertEqual(strict.post(url, {'candidate': PERSONAL}).status_code, 403)
+        weak = self.client.post(url, {'candidate': '1234567890'})
+        self.assertEqual(weak['Cache-Control'], 'private, no-store')
+        self.assertEqual(set(weak.json()['failed']), {'password_too_common', 'password_entirely_numeric'})
+        self.assertNotContains(weak, '1234567890')
+        self.assertIn('password_too_similar', self.client.post(url, {'candidate': self.student.username}).json()['failed'])
+        self.assertEqual(self.client.post(url, {'candidate': PERSONAL}).json(), {'failed': []})
+        self.student.refresh_from_db()
+        self.assertTrue(self.student.password_change_required)
+        self.assertTrue(self.student.check_password(TEMP))
 
     def test_password_change_requires_old_password_csrf_and_rolls_back_on_audit_failure(self):
         self.require_password()

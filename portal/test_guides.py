@@ -8,7 +8,7 @@ from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 from .forms import ServiceGuideForm
 from .models import Audit, Conversation, GuideAttachment, Matter, Message, ServiceGuide, User
-from .uploads import GUIDE_FILE_TYPES, GUIDE_MAX_FILE_BYTES
+from .uploads import GUIDE_FILE_TYPES, MAX_ATTACHMENT_BYTES
 
 
 @override_settings(PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"])
@@ -98,6 +98,21 @@ class ServiceGuideTests(TestCase):
                 self.assertFalse(form.is_valid())
                 self.assertIn(field, form.errors)
         self.assertFalse(ServiceGuideForm(data=self.data(category="unknown")).is_valid())
+
+    def test_guide_checks_phone_entries_and_accepts_other_contact_methods(self):
+        for contact in ["1380013800", "电话：12345；teacher@example.edu", "teacher@example.edu / 座机：ab123"]:
+            with self.subTest(contact=contact):
+                form = ServiceGuideForm(data=self.data(contact=contact))
+                self.assertFalse(form.is_valid())
+                self.assertEqual(form.errors.as_data()["contact"][0].code, "invalid_phone")
+        for contact in ["电话：0571-12345678；teacher@example.edu", "12345678@example.edu", "请在工作日到办公室咨询"]:
+            with self.subTest(contact=contact):
+                form = ServiceGuideForm(data=self.data(contact=contact))
+                self.assertTrue(form.is_valid(), form.errors)
+        self.guide.contact = "00000000000"
+        self.guide.save(update_fields=["contact"])
+        form = ServiceGuideForm(data=self.data(contact=self.guide.contact), instance=self.guide)
+        self.assertTrue(form.is_valid(), form.errors)
 
     def test_search_category_and_pagination_for_student(self):
         self.client.force_login(self.student)
@@ -195,7 +210,7 @@ class ServiceGuideTests(TestCase):
             self.assertTrue(response.context["form"].errors.get("attachments"))
             self.assertFalse(ServiceGuide.objects.filter(title="新的办事指南").exists())
         oversized = self.document()
-        oversized.size = GUIDE_MAX_FILE_BYTES + 1
+        oversized.size = MAX_ATTACHMENT_BYTES + 1
         form = ServiceGuideForm(data=self.data(), files={"attachments": [oversized]})
         self.assertFalse(form.is_valid())
         self.assertIn("20 MB", str(form.errors))
@@ -219,7 +234,7 @@ class ServiceGuideTests(TestCase):
             self.attachment()
         self.client.force_login(self.admin)
         url = reverse("guide_edit", args=[self.guide.pk])
-        self.assertContains(self.client.post(url, self.data(attachments=[self.document()])), "最多保留 10 个附件")
+        self.assertContains(self.client.post(url, self.data(attachments=[self.document()])), "保留与新增附件合计最多 10 份")
         remove = self.guide.attachments.first()
         self.assertEqual(self.client.post(url, self.data(remove_attachments=[remove.pk], attachments=[self.document()])).status_code, 302)
         self.assertEqual(self.guide.attachments.count(), 10)

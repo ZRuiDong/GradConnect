@@ -11,7 +11,7 @@
   <dt>姓名</dt><dd>{{ item.student_name }}</dd><dt>学号</dt><dd>{{ item.student_number }}</dd>
   <dt>开始时间</dt><dd>{{ item.starts_at|date:'Y-m-d H:i' }}</dd><dt>结束时间</dt><dd>{{ item.ends_at|date:'Y-m-d H:i' }}</dd>
   {% if kind == 'internship' %}<dt>实习单位</dt><dd>{{ item.employer }}</dd><dt>实习岗位</dt><dd>{{ item.position }}</dd>{% else %}<dt>租房原因</dt><dd>{{ item.get_rental_reason_display }}{% if item.reason_detail %}<div class="prose">{{ item.reason_detail|linebreaks }}</div>{% endif %}</dd>{% endif %}
-  <dt>{% if kind == 'internship' %}实习地址{% else %}租房详细地址{% endif %}</dt><dd>{{ item.address }}</dd>
+  <dt>{% if kind == 'internship' %}实习地址{% else %}租房详细地址{% endif %}</dt><dd>{{ item.full_address }}</dd>
   <dt>本人联系方式</dt><dd>{{ item.contact }}</dd><dt>紧急联系人</dt><dd>{{ item.emergency_name }}</dd><dt>紧急联系方式</dt><dd>{{ item.emergency_contact }}</dd>
   {% if kind == 'rental' %}<dt>是否有校内宿舍</dt><dd>{{ item.has_dorm|yesno:'是,否,未填写' }}</dd>{% if item.has_dorm %}<dt>校内宿舍号</dt><dd>{{ item.dorm_number }}</dd>{% endif %}{% endif %}
   <dt>提交时间</dt><dd>{{ item.created_at|date:'Y-m-d H:i' }}</dd>

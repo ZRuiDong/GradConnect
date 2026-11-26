@@ -18,12 +18,22 @@ from django.utils import timezone
 from .forms import CadreTenureImportForm
 from .models import Audit, CadreTenure, StudentRosterBatch, User
 from .student_state import student_edit_digest, student_profile_digest
+from .student_services import mark_students_archived, student_identity_digest
 
 
 MAX_ROWS = 2000
 MAX_BYTES = 5 * 1024 * 1024
 DEFAULT_END = date(2999, 12, 31)
-HEADERS = {"graduate": ["学号", "姓名"], "tenure": ["学号", "姓名", "任职职务", "开始日期", "结束日期"]}
+HEADERS = {"graduate": ["学号", "姓名"], "archive": ["学号", "姓名"],
+           "tenure": ["学号", "姓名", "任职职务", "开始日期", "结束日期"]}
+
+
+def roster_student_digest(student, kind):
+    if kind == "archive":
+        return student_identity_digest([student])
+    if kind == "tenure":
+        return student_edit_digest(student)
+    return student_profile_digest(student)
 
 
 def _text(value, number_format=""):
@@ -119,7 +129,7 @@ def parse_roster(upload, kind):
             if not student or not name or name != student.full_name.strip():
                 raise ValidationError("学号不存在、不是学生账号，或姓名与账号不一致。")
             row = {"student_id": student.pk, "username": username, "name": name,
-                   "source_digest": student_edit_digest(student) if kind == "tenure" else student_profile_digest(student),
+                   "source_digest": roster_student_digest(student, kind),
                    "original_status": student.enrollment_status}
             key = username
             if kind == "tenure":
@@ -137,6 +147,8 @@ def parse_roster(upload, kind):
                 old = existing.get((student.pk, position, start))
                 row.update(position=position, starts_on=start.isoformat(), ends_on=end.isoformat(),
                            tenure_id=old.pk if old else None, action="更新结束日期" if old else "新增履职记录")
+            elif kind == "archive":
+                row["action"] = "已归档" if student.is_archived else "归档并停用"
             else:
                 row["action"] = "已毕业，无需重复修改" if student.enrollment_status == User.EnrollmentStatus.GRADUATED else "在校 → 毕业"
             if key in seen:
@@ -173,15 +185,17 @@ def confirm_roster(batch_id, actor):
         raise ValidationError("该批次已经处理，请勿重复确认。")
     if batch.created_at < timezone.now() - timedelta(days=1) or not batch.payload or len(batch.payload) != batch.row_count or batch.row_count > MAX_ROWS:
         raise ValidationError("预览已过期或失效，请重新上传。")
-    query = User.objects.select_for_update().filter(pk__in={row["student_id"] for row in batch.payload}, is_staff=False, is_superuser=False)
+    query = User.objects.select_for_update().filter(pk__in={row["student_id"] for row in batch.payload}, is_staff=False, is_superuser=False).order_by("pk")
     users = {user.pk: user for user in (query.prefetch_related("cadre_tenures") if batch.kind == "tenure" else query)}
     for row in batch.payload:
         student = users.get(row["student_id"])
-        digest = student_edit_digest(student) if student and batch.kind == "tenure" else student_profile_digest(student) if student else None
-        if not student or student.username != row["username"] or digest != row["source_digest"]:
+        if not student or student.username != row["username"] or roster_student_digest(student, batch.kind) != row["source_digest"]:
             raise ValidationError("预览后有学生资料或履职记录发生变化，本次整批未修改，请重新上传并核对。")
     if batch.kind == "graduate":
         changed = User.objects.filter(pk__in=users, enrollment_status=User.EnrollmentStatus.ENROLLED).update(enrollment_status=User.EnrollmentStatus.GRADUATED)
+    elif batch.kind == "archive":
+        users = {key: user for key, user in users.items() if not user.is_archived}
+        changed = mark_students_archived(users)
     elif batch.kind == "tenure":
         creates, updates = [], []
         old = {item.pk: item for item in CadreTenure.objects.select_for_update().filter(
@@ -203,7 +217,9 @@ def confirm_roster(batch_id, actor):
         changed = len(batch.payload)
     else:
         raise ValidationError("导入类型无效。")
-    Audit.objects.bulk_create([Audit(actor=actor, action="批量设置毕业" if batch.kind == "graduate" else "批量导入履职记录", target=f"portal.User:{user.pk}") for user in users.values()], batch_size=500)
+    actions = {"graduate": "批量设置毕业", "tenure": "批量导入履职记录", "archive": "导入名单归档停用学生"}
+    Audit.objects.bulk_create([Audit(actor=actor, action=actions[batch.kind], target=f"portal.User:{user.pk}")
+                               for user in users.values()], batch_size=500)
     batch.is_confirmed, batch.confirmed_at, batch.payload = True, timezone.now(), []
     batch.save(update_fields=["is_confirmed", "confirmed_at", "payload"])
     return changed

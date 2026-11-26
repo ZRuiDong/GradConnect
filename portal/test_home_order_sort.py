@@ -176,8 +176,8 @@ class HomeAndTableSortTests(TestCase):
                 self.assertEqual(response.context['page_obj'].paginator.per_page,1)
                 if name == 'account_list':
                     self.assertNotContains(response,'sort-triangle')
-                    self.assertContains(response,'data-column-resizer="identity"')
-                    self.assertContains(response,'学号 / 姓名')
+                    self.assertContains(response,'data-column-resizer="username"')
+                    self.assertContains(response,'data-column-resizer="name"')
                 else:
                     self.assertContains(response,'sort-triangle asc')
                 self.assertIn('sort='+key,response.context['querystring'])

@@ -8,15 +8,20 @@ from django.db import models
 from django.db.models import Q
 from django.utils import timezone
 from django.utils.crypto import salted_hmac
+from .uploads import NOTIFICATION_FILE_TYPES
 
 
 def private_upload(instance, filename):
     return f"{instance._meta.model_name}/{uuid4().hex}{Path(filename).suffix.lower()}"
 
 
-def leave_attachment_upload(instance, filename):
+def opaque_upload(instance, filename):
     # 文件类型不限，私有存储路径不使用用户提供的文件名或扩展名。
-    return f"leaveattachment/{uuid4().hex}"
+    return f"{instance._meta.model_name}/{uuid4().hex}"
+
+
+def leave_attachment_upload(instance, filename):
+    return opaque_upload(instance, filename)
 
 
 class User(AbstractUser):
@@ -160,7 +165,6 @@ class Notification(Timestamped):
     category = models.CharField("通知类别", max_length=20, choices=Category, default=Category.OTHER, db_index=True)
     summary = models.CharField("通知摘要", max_length=300, blank=True)
     body = models.TextField("通知正文", max_length=20000, blank=True)
-    attachment = models.FileField("PDF 附件", upload_to=private_upload, blank=True)
     status = models.CharField(max_length=12, choices=Status, default=Status.PUBLISHED, db_index=True)
     published_at = models.DateTimeField(default=timezone.now)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="created_notifications")
@@ -169,6 +173,34 @@ class Notification(Timestamped):
 
     class Meta:
         ordering = ["-display_order", "-updated_at", "-pk"]
+
+
+class PublicationAttachment(models.Model):
+    original_name = models.CharField(max_length=255)
+
+    class Meta:
+        abstract = True
+        ordering = ["pk"]
+
+    @property
+    def content_type(self):
+        return NOTIFICATION_FILE_TYPES.get(Path(self.original_name).suffix.lower(), "application/octet-stream")
+
+    @property
+    def is_pdf(self):
+        return self.content_type == "application/pdf"
+
+    @property
+    def is_image(self):
+        return self.content_type.startswith("image/")
+
+    def __str__(self):
+        return self.original_name
+
+
+class NotificationAttachment(PublicationAttachment):
+    notification = models.ForeignKey(Notification, on_delete=models.CASCADE, related_name="attachments")
+    file = models.FileField(upload_to=private_upload)
 
 
 class Policy(Timestamped):
@@ -198,7 +230,6 @@ class PolicyRevision(Timestamped):
     legacy_category = models.CharField("迁移前分类", max_length=60, null=True, blank=True, editable=False)
     summary = models.CharField("摘要", max_length=300, blank=True)
     body = models.TextField("正文", blank=True)
-    attachment = models.FileField("PDF 附件", upload_to=private_upload, blank=True)
     is_draft = models.BooleanField(default=True)
     class Meta:
         ordering = ["-number"]
@@ -206,6 +237,11 @@ class PolicyRevision(Timestamped):
             models.UniqueConstraint(fields=["policy", "number"], name="unique_policy_version"),
             models.UniqueConstraint(fields=["policy"], condition=Q(is_draft=True), name="one_policy_draft"),
         ]
+
+
+class PolicyAttachment(PublicationAttachment):
+    revision = models.ForeignKey(PolicyRevision, on_delete=models.CASCADE, related_name="attachments")
+    file = models.FileField(upload_to=opaque_upload)
 
 
 class Leave(Timestamped):
@@ -282,6 +318,8 @@ class Registration(Timestamped):
     ends_at = models.DateTimeField("结束时间")
     employer = models.CharField("实习单位", max_length=200, blank=True)
     position = models.CharField("实习岗位", max_length=200, blank=True)
+    province = models.CharField("省份 / 地区", max_length=40, blank=True, default="")
+    city = models.CharField("城市", max_length=40, blank=True, default="")
     address = models.CharField("详细地址", max_length=400)
     contact = models.CharField("本人联系方式", max_length=100)
     emergency_name = models.CharField("紧急联系人", max_length=80)
@@ -298,6 +336,13 @@ class Registration(Timestamped):
     class Meta:
         ordering = ["-created_at", "-pk"]
         constraints = [models.CheckConstraint(condition=Q(ends_at__gt=models.F("starts_at")), name="registration_end_after_start")]
+
+    @property
+    def full_address(self):
+        region = self.province + (self.city if self.city != self.province else "")
+        if self.address.replace(" ", "").startswith(region):
+            return self.address
+        return region + self.address
 
 
 class RegistrationAttachment(models.Model):
@@ -425,6 +470,20 @@ class Message(models.Model):
         ordering = ["created_at", "pk"]
 
 
+class MessageAttachment(models.Model):
+    message = models.ForeignKey(Message, on_delete=models.CASCADE, related_name="attachments")
+    file = models.FileField(upload_to=opaque_upload)
+    original_name = models.CharField(max_length=255)
+
+    class Meta:
+        ordering = ["pk"]
+
+    @property
+    def image_type(self):
+        content_type = NOTIFICATION_FILE_TYPES.get(Path(self.original_name).suffix.lower(), "")
+        return content_type if content_type.startswith("image/") else ""
+
+
 class InboxNotice(models.Model):
     class Kind(models.TextChoices):
         CONSULTATION = "consultation", "咨询回复"
@@ -491,8 +550,13 @@ class AttendanceBatch(models.Model):
 
 
 class StudentImportBatch(models.Model):
+    class Mode(models.TextChoices):
+        CREATE = "create", "新增学生"
+        UPDATE = "update", "更新已有学生资料"
+        MERGE = "merge", "批量导入 / 修改"
+
     format_version = models.PositiveSmallIntegerField(default=3)
-    mode = models.CharField(max_length=10, choices=[("create", "新增学生"), ("update", "更新已有学生资料")], default="create")
+    mode = models.CharField(max_length=10, choices=Mode, default=Mode.CREATE)
     uploaded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
     row_count = models.PositiveIntegerField()
     # 仅保存校验后的身份字段和密码哈希，原始 CSV 与明文密码均不保存。
@@ -509,6 +573,7 @@ class StudentRosterBatch(models.Model):
     class Kind(models.TextChoices):
         GRADUATE = "graduate", "批量修改毕业学生"
         TENURE = "tenure", "导入履职信息"
+        ARCHIVE = "archive", "导入归档名单"
 
     kind = models.CharField(max_length=10, choices=Kind)
     uploaded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)

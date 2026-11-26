@@ -1,0 +1,15 @@
+{% for attachment in attachments %}
+  {% url attachment_route attachment_owner.pk attachment.pk as file_url %}
+  <div class="attachment-bar">
+    <div class="attachment-name">
+      <strong>{{ attachment.original_name }}</strong>
+      <small>{% if attachment.is_pdf or attachment.is_image %}可在线查看或下载{% else %}下载后使用相应软件查看{% endif %}</small>
+    </div>
+    <a class="button secondary" href="{{ file_url }}?download=1">下载附件 ↓</a>
+  </div>
+  {% if attachment.is_pdf %}
+    <iframe class="pdf-preview" title="{{ attachment.original_name }} PDF 预览" src="{{ file_url }}" loading="lazy"></iframe>
+  {% elif attachment.is_image %}
+    <a class="notification-image-link" href="{{ file_url }}" target="_blank" rel="noopener"><img class="notification-image-preview" src="{{ file_url }}" alt="{{ attachment.original_name }}" loading="lazy"></a>
+  {% endif %}
+{% endfor %}

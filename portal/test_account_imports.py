@@ -67,7 +67,8 @@ class StudentAccountImportTests(TestCase):
         self.assertTrue(self.client.login(username="00000003", password="Initial!Maple2026"))
         self.assertRedirects(self.client.get(reverse('dashboard')), reverse('password_change'))
         self.assertRedirects(self.client.post(reverse('password_change'), {'old_password': 'Initial!Maple2026',
-            'new_password1': 'Personal!Maple9842', 'new_password2': 'Personal!Maple9842'}), reverse('password_change_done'))
+            'new_password1': 'Personal!Maple9842', 'new_password2': 'Personal!Maple9842'}), reverse('login'))
+        self.assertTrue(self.client.login(username="00000003", password="Personal!Maple9842"))
         self.assertContains(self.client.get(reverse("dashboard")), "新学生甲")
         self.assertEqual(self.client.get(reverse("account_list")).status_code, 403)
         batch.refresh_from_db()
@@ -82,6 +83,62 @@ class StudentAccountImportTests(TestCase):
         self.assertTrue(response.content.startswith(b"\xef\xbb\xbf"))
         self.assertEqual(list(csv.reader(io.StringIO(response.content.decode("utf-8-sig")))), [STUDENT_IMPORT_HEADERS])
         self.assertIn("attachment", response["Content-Disposition"])
+
+    def test_unified_upload_creates_updates_and_preserves_blanks_in_same_file(self):
+        self.client.force_login(self.admin)
+        self.student.student_class = "原班级"
+        self.student.save(update_fields=["student_class"])
+        password = self.student.password
+        kept = User.objects.create_user(username="00000005", full_name="保留学生")
+        upload = self.upload_file([
+            [self.student.username, "", "", "毕业", "", "  ", "预备党员", "", "忽略已有学生密码"],
+            ["00000003", "新学生甲", "110000199001010001", "在校", "", "", "", "", "Initial!Maple2026"],
+            [kept.username],
+        ])
+        response = self.client.post(reverse("account_upload"), {"file": upload}, HTTP_ACCEPT="application/x-ndjson")
+        events = [json.loads(line) for line in response.streaming_content]
+        batch = StudentImportBatch.objects.get()
+        self.assertEqual(batch.mode, "merge")
+        self.assertNotIn("password_hash", batch.payload[0])
+        self.assertEqual(batch.payload[0]["update_fields"], ["enrollment_status", "political_status"])
+        url = events[-1]["preview"]
+        preview = self.client.get(url)
+        for operation in ["新增账号", "修改资料", "保留原资料"]:
+            self.assertContains(preview, operation)
+        self.assertFalse(User.objects.filter(username="00000003").exists())
+        self.client.post(url, {"action": "confirm"})
+        self.student.refresh_from_db()
+        self.assertEqual((self.student.full_name, self.student.student_class), ("已有学生", "原班级"))
+        self.assertEqual((self.student.password, self.student.political_status), (password, "probationary"))
+        self.assertEqual(self.student.enrollment_status, User.EnrollmentStatus.GRADUATED)
+        self.assertTrue(self.student.is_active)
+        self.assertFalse(self.student.is_archived)
+        self.assertTrue(User.objects.get(username="00000003").check_password("Initial!Maple2026"))
+        kept.refresh_from_db()
+        self.assertEqual(kept.full_name, "保留学生")
+
+    def test_unified_upload_rejects_missing_and_admin_student_numbers(self):
+        self.client.force_login(self.admin)
+        url = reverse("account_upload")
+        for rows, error in [([["", "应被拒绝"]], "学号必须填写"),
+                            ([[self.admin.username, "应被拒绝"]], "属于管理员"),
+                            ([["00000003", "缺少必填项"]], "初始密码")]:
+            upload = self.upload_file(rows, header=["学号", "姓名"])
+            self.assertContains(self.client.post(url, {"file": upload}), error)
+        self.assertFalse(StudentImportBatch.objects.exists())
+
+    def test_unified_confirmation_rolls_back_new_accounts_when_existing_profile_changes(self):
+        self.client.force_login(self.admin)
+        upload = self.upload_file([
+            [self.student.username, "名单上的姓名", "", "", "", "", "", "", ""],
+            ["00000003", "新学生", "110000199001010001", "在校", "", "", "", "", "Initial!Maple2026"],
+        ])
+        preview = self.client.post(reverse("account_upload"), {"file": upload})
+        self.assertEqual(preview.status_code, 302)
+        User.objects.filter(pk=self.student.pk).update(full_name="另一管理员更新的姓名")
+        self.assertContains(self.client.post(preview.url, {"action": "confirm"}, follow=True), "本次未更新任何资料")
+        self.assertFalse(User.objects.filter(username="00000003").exists())
+        self.assertEqual(User.objects.get(pk=self.student.pk).full_name, "另一管理员更新的姓名")
 
     def test_stream_reports_only_completed_counts_until_preview_is_saved(self):
         self.client.force_login(self.admin)
@@ -167,7 +224,7 @@ class StudentAccountImportTests(TestCase):
         original = self.student.password
         self.client.force_login(self.admin)
         upload = self.upload_file([["00000003", "新学生", "", "Initial!Maple2026"], [self.student.username, "覆盖姓名", "", "Changed!Cedar2026"]])
-        self.assertContains(self.client.post(reverse("account_upload"), {"file": upload}), "第 3 行：该学号已存在")
+        self.assertContains(self.client.post(reverse("account_upload"), {"mode": "create", "file": upload}), "第 3 行：该学号已存在")
         self.assertEqual(StudentImportBatch.objects.count(), 0)
         self.assertFalse(User.objects.filter(username="00000003").exists())
         self.student.refresh_from_db()

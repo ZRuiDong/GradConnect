@@ -162,9 +162,10 @@ class ComprehensiveDataTests(TestCase):
                     from django.core.exceptions import ValidationError
                     with self.assertRaises(ValidationError):
                         parse_attendance(SimpleUploadedFile(name,package.read(name)))
-        for item in Notification.objects.filter(created_by__username="qa_admin").exclude(attachment=""):
-            with item.attachment.open("rb") as file:
-                validate_notification_upload(SimpleUploadedFile(item.attachment.name,file.read()))
+        for item in Notification.objects.filter(created_by__username="qa_admin").prefetch_related("attachments"):
+            for attachment in item.attachments.all():
+                with attachment.file.open("rb") as file:
+                    validate_notification_upload(SimpleUploadedFile(attachment.original_name,file.read()))
         for item in Registration.objects.prefetch_related("attachments"):
             for attachment in item.attachments.all():
                 with attachment.file.open("rb") as file:
@@ -172,7 +173,8 @@ class ComprehensiveDataTests(TestCase):
 
     def test_clear_only_removes_tagged_data_and_shared_files_stay_if_referenced(self):
         self.seed()
-        kept=Notification.objects.create(title="外部仍引用测试PDF",body="保留文件",created_by=self.admin,attachment=MEDIA_PREFIX+"sample.pdf")
+        kept=Notification.objects.create(title="外部仍引用测试PDF",body="保留文件",created_by=self.admin)
+        kept.attachments.create(file=MEDIA_PREFIX+"sample.pdf", original_name="sample.pdf")
         self.assertTrue(clear_dataset())
         self.assertTrue(User.objects.filter(pk=self.original.pk).exists())
         self.assertTrue(Notification.objects.filter(pk=self.notice.pk).exists())

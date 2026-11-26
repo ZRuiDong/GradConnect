@@ -14,21 +14,22 @@ from django.views.decorators.http import require_POST
 from .forms import AccountForm, CadreTenureForm, CadreTenureFormSet, StudentCreationForm, StudentDeleteConfirmForm, StudentFilterForm
 from .models import CadreTenure, StudentImportBatch, StudentRosterBatch, User
 from .services import audit
-from .student_services import delete_students, filtered_students, protected_student_ids, student_identity_digest, student_queryset
+from .student_services import archive_students, delete_students, filtered_students, protected_student_ids, student_identity_digest, student_queryset
 from .student_state import student_edit_digest
 from .views import page_context, staff_only
 
 
 STUDENT_TABLE_COLUMNS = [
-    {"key": "select", "label": "选择", "width": 46, "min": 46, "max": 46},
-    {"key": "identity", "label": "学号 / 姓名", "width": 190, "min": 120, "max": 480},
-    {"key": "id_number", "label": "身份证号", "width": 164, "min": 130, "max": 300},
-    {"key": "enrollment", "label": "在校状态", "width": 88, "min": 76, "max": 160},
-    {"key": "branch", "label": "党支部 / 班级", "width": 184, "min": 110, "max": 450},
-    {"key": "politics", "label": "政治面貌", "width": 168, "min": 100, "max": 450},
-    {"key": "roles", "label": "当前履职职务", "width": 200, "min": 120, "max": 500},
-    {"key": "active", "label": "账号状态", "width": 88, "min": 76, "max": 180},
-    {"key": "actions", "label": "操作", "width": 300, "min": 280, "max": 420},
+    {"key": "select", "label": "选择", "width": 40, "min": 40, "max": 40},
+    {"key": "username", "label": "学号", "width": 134, "min": 90, "max": 300},
+    {"key": "name", "label": "姓名", "width": 96, "min": 75, "max": 300},
+    {"key": "enrollment", "label": "在校状态", "width": 81, "min": 74, "max": 160},
+    {"key": "class", "label": "班级", "width": 68, "min": 58, "max": 250},
+    {"key": "branch", "label": "党支部", "width": 143, "min": 92, "max": 450},
+    {"key": "politics", "label": "政治面貌", "width": 113, "min": 81, "max": 450},
+    {"key": "roles", "label": "当前履职职务", "width": 129, "min": 106, "max": 500},
+    {"key": "active", "label": "账号状态", "width": 85, "min": 75, "max": 180},
+    {"key": "actions", "label": "操作", "width": 168, "min": 108, "max": 420},
 ]
 
 
@@ -214,6 +215,7 @@ def account_status(request, pk, action):
 @staff_only
 @require_POST
 def account_delete_prepare(request):
+    operation = "archive" if request.POST.get("operation") == "archive" else "delete"
     form = filter_form(request)
     qs = filtered_students(form).filter(is_archived=False)
     ids = request.POST.getlist("ids")
@@ -229,7 +231,7 @@ def account_delete_prepare(request):
         raise Http404
     students = list(qs.filter(pk__in=ids))
     if not form.is_valid() or not ids or len(students) != len(ids):
-        messages.error(request, "请使用有效筛选条件选择当前学生，已归档学生和管理员不能删除。")
+        messages.error(request, "请先选择要处理的学生。已归档学生和管理员不在本次操作范围内。")
         return redirect(reverse("account_list") + ("?" + request.GET.urlencode() if request.GET else ""))
     token = secrets.token_urlsafe(24)
     now = timezone.now().timestamp()
@@ -237,7 +239,8 @@ def account_delete_prepare(request):
                 if now - value["created"] < 1800}
     if len(previews) >= 5:
         previews.pop(next(iter(previews)))
-    previews[token] = {"ids": ids, "digest": student_identity_digest(students), "created": now, "owner": request.user.pk}
+    previews[token] = {"ids": ids, "digest": student_identity_digest(students), "created": now,
+                       "owner": request.user.pk, "operation": operation}
     request.session["student_delete_previews"] = previews
     return redirect("account_delete_confirm", token=token)
 
@@ -247,8 +250,11 @@ def account_delete_confirm(request, token):
     previews = request.session.get("student_delete_previews", {})
     intent = previews.get(token)
     if not intent or intent["owner"] != request.user.pk or timezone.now().timestamp() - intent["created"] >= 1800:
-        raise Http404("删除核对已失效，请重新选择学生。")
+        raise Http404("名单核对已失效，请重新选择学生。")
+    archive_only = intent.get("operation") == "archive"
     form = StudentDeleteConfirmForm(request.POST or None)
+    if archive_only:
+        form.fields["confirmed"].label = "我已核对名单，确认归档并停用这些学生的账号。"
     if request.method == "POST":
         if request.POST.get("action") == "cancel":
             previews.pop(token)
@@ -256,18 +262,24 @@ def account_delete_confirm(request, token):
             return redirect("account_list")
         if form.is_valid():
             try:
-                deleted, archived = delete_students(intent["ids"], request.user, intent["digest"])
+                if archive_only:
+                    archived = archive_students(intent["ids"], request.user, intent["digest"])
+                    result = f"已归档并停用 {archived} 名学生的账号，历史记录已保留。"
+                else:
+                    deleted, archived = delete_students(intent["ids"], request.user, intent["digest"])
+                    result = f"已彻底删除 {deleted} 名无业务关联的学生，归档并停用 {archived} 名有历史记录的学生。"
             except ValidationError as exc:
                 form.add_error(None, exc)
             else:
                 previews.pop(token)
                 request.session["student_delete_previews"] = previews
-                messages.success(request, f"已彻底删除 {deleted} 名无业务关联的学生，归档并停用 {archived} 名有历史记录的学生。")
+                messages.success(request, result)
                 return redirect("account_list")
     students = list(student_queryset().filter(pk__in=intent["ids"]))
-    protected = protected_student_ids(intent["ids"])
+    protected = set(intent["ids"]) if archive_only else protected_student_ids(intent["ids"])
     for item in students:
         item.will_archive = item.pk in protected
     return render(request, "portal/account_delete_confirm.html", {**page_context(request, students, per_page=100),
-        "form": form, "total_count": len(students), "archive_count": len(protected), "delete_count": len(students) - len(protected)},
+        "form": form, "total_count": len(students), "archive_count": len(protected), "delete_count": len(students) - len(protected),
+        "archive_only": archive_only},
         status=400 if form.errors else 200)

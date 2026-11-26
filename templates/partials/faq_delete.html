@@ -1,0 +1,3 @@
+<form method="post" action="{% url 'faq_action' item.pk 'delete' %}" data-confirm="删除后，本条官方问答将无法恢复。确认删除？">
+  {% csrf_token %}<button class="button danger" type="submit">删除问答</button>
+</form>

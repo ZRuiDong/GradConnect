@@ -67,7 +67,11 @@ set +a
 
 生产中 `USE_X_ACCEL_REDIRECT=1`，Django 先校验登录、数据归属和发布状态，再由 Nginx 内部传送文件，支持视频 Range 请求。`/_protected/` 的 `internal` 必须保留，不能将 `media/` 配成公共静态目录。Nginx 必须覆盖 `X-Forwarded-Proto`，应用仅接受本机代理。
 
-Nginx 的普通入口请求体上限为 32 MB，学生账号导入为 6 MB，视频上传为 512 MB。指南新增与编辑、日常请假、实习及租房申请（含重新提交）均为 256 MB。应用另行校验账号 CSV 最多 5 MB、单视频最多 500 MB、指南与申请至多 10 个附件且每个最多 20 MB。升级日常请假佐证材料功能时，执行 `python manage.py migrate` 应用 `0018_leave_attachment`，并将 `deploy/nginx.conf` 中涵盖 `/leaves/new/` 的上传规则合并至当前站点，运行 `nginx -t` 后重载 Nginx。Nginx 请求体临时目录和系统临时目录应有足够空间。
+Nginx 的普通入口请求体上限为 32 MB，学生账号导入为 6 MB，视频上传为 512 MB。通知、规章制度、指南的新增与编辑，日常请假、实习、租房的提交与重新提交，以及发起和回复咨询的入口均为 256 MB。应用将每条内容、申请或消息的附件限制为 10 份、每份最多 20 MB。
+
+视频文件上限为 500 MB。将 `deploy/nginx.conf` 中的 `/videos/new/` 与 `@gradconnect_video_too_large` 一并部署到承载应用的站点，确保 Nginx 拒绝超大的请求时也能显示上限和返回入口。
+
+升级附件功能时，先备份数据库和媒体目录，再执行 `python manage.py migrate` 应用迁移至 `0020_consultation_message_attachments`。运行 `python manage.py collectstatic --noinput`，将 `deploy/nginx.conf` 中对应入口的上传规则合并到当前站点，检查 `nginx -t` 后重载 Nginx 并重启应用。历史附件迁移继续引用原文件。
 
 账号批量导入支持单次 2000 人 / 5 MB。同步 `deploy/nginx.conf` 中 `location = /accounts/upload/` 的专用配置（`proxy_read_timeout 600s`），执行 `sudo nginx -t` 后重载。Gunicorn 保持 `gthread`，其 `timeout` 是工作进程心跳超时，不是长请求的响应等待期限。同步 `graceful_timeout=600`，并同步 systemd 的 `KillSignal=SIGTERM`、`TimeoutStopSec=620`，执行 `systemctl daemon-reload` 后在维护窗口重启应用。这样工作进程自动回收及平滑重启可以等待批量请求完成。若服务器前还有其他代理或网关，也要核对该上传入口的等待时间。建议仍在导入结束后部署更新。
 

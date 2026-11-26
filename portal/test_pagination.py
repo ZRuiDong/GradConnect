@@ -114,14 +114,14 @@ class ListPaginationTests(TestCase):
         self.assertEqual(self.client.get(reverse("account_list")).context["per_page"], 1)
         self.assertEqual(self.client.get(reverse("notification_list")).context["per_page"], 12)
 
-    def test_long_student_fields_are_bounded_and_identity_stays_masked(self):
+    def test_long_student_fields_are_bounded_and_id_number_is_omitted(self):
         response = self.client.get(reverse("account_list"), {"q": self.student.username})
-        self.assertContains(response, 'data-resizable-columns="students"')
-        self.assertContains(response, 'data-column-resizer=', count=8)
+        self.assertContains(response, 'data-resizable-columns="student-overview"')
+        self.assertContains(response, 'data-column-resizer=', count=9)
         self.assertContains(response, 'title="' + self.student.full_name + '"')
         self.assertNotContains(response, self.student.id_number)
-        self.assertContains(response, self.student.masked_id_number)
-        self.assertContains(response, 'data-reset-columns="students"')
+        self.assertNotContains(response, self.student.masked_id_number)
+        self.assertContains(response, 'data-reset-columns="student-overview"')
 
     def test_cadre_history_pagination_still_displays_all_current_jobs(self):
         today = timezone.localdate()

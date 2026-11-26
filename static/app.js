@@ -23,6 +23,189 @@ document.querySelectorAll('form[data-confirm]').forEach(form => {
     if (!window.confirm(form.dataset.confirm)) event.preventDefault();
   });
 });
+
+document.querySelectorAll('[data-password-form]').forEach(form => {
+  const oldPassword = form.elements.old_password;
+  const newPassword = form.elements.new_password1;
+  const confirmation = form.elements.new_password2;
+  const checklist = form.querySelector('[data-password-checklist]');
+  const minimum = Number(checklist.dataset.minLength);
+  const checks = new Map(Array.from(checklist.querySelectorAll('[data-password-check]'),
+    row => [row.dataset.passwordCheck, row]));
+  const remoteChecks = ['password_entirely_numeric', 'password_too_common', 'password_too_similar'];
+  const labels = {empty: '待输入', pending: '检查中', pass: '已满足', fail: '未满足', deferred: '保存时检查'};
+  let timer;
+  let controller;
+
+  function setCheck(name, state) {
+    const row = checks.get(name);
+    if (!row) return;
+    row.dataset.state = state;
+    row.querySelector('[data-check-state]').textContent = labels[state];
+  }
+
+  function checkMatches() {
+    const candidate = newPassword.value;
+    setCheck('old', candidate && oldPassword.value ? (candidate === oldPassword.value ? 'fail' : 'pass') : 'empty');
+    setCheck('confirmation', candidate && confirmation.value ? (candidate === confirmation.value ? 'pass' : 'fail') : 'empty');
+  }
+
+  function checkRules() {
+    window.clearTimeout(timer);
+    controller?.abort();
+    const candidate = newPassword.value;
+    const length = Array.from(candidate).length;
+    setCheck('password_too_short', candidate ? (length >= minimum ? 'pass' : 'fail') : 'empty');
+    checkMatches();
+    if (!candidate || length > 1024) {
+      remoteChecks.forEach(rule => setCheck(rule, candidate ? 'deferred' : 'empty'));
+      return;
+    }
+    remoteChecks.forEach(rule => setCheck(rule, 'pending'));
+    timer = window.setTimeout(async () => {
+      controller = new AbortController();
+      const {signal} = controller;
+      try {
+        const response = await fetch(form.dataset.ruleUrl, {
+          method: 'POST',
+          body: new URLSearchParams({candidate, csrfmiddlewaretoken: form.elements.csrfmiddlewaretoken.value}),
+          headers: {Accept: 'application/json'},
+          cache: 'no-store',
+          signal
+        });
+        if (!response.ok) throw new Error('Password rule check failed');
+        const {failed} = await response.json();
+        if (signal.aborted || newPassword.value !== candidate) return;
+        remoteChecks.forEach(rule => setCheck(rule, failed.includes(rule) ? 'fail' : 'pass'));
+      } catch {
+        if (!signal.aborted) remoteChecks.forEach(rule => setCheck(rule, 'deferred'));
+      }
+    }, 300);
+  }
+
+  newPassword.addEventListener('input', checkRules);
+  newPassword.addEventListener('change', checkRules);
+  [oldPassword, confirmation].forEach(field => {
+    field.addEventListener('input', checkMatches);
+    field.addEventListener('change', checkMatches);
+  });
+  form.addEventListener('input', event => {
+    if (![oldPassword, newPassword, confirmation].includes(event.target)) return;
+    const field = event.target.closest('.field');
+    field.classList.remove('invalid');
+    field.querySelectorAll('.field-error').forEach(error => error.remove());
+    event.target.removeAttribute('aria-invalid');
+  });
+  form.addEventListener('submit', () => {
+    window.clearTimeout(timer);
+    controller?.abort();
+  });
+  checkRules();
+});
+
+document.querySelectorAll('input[type="file"][data-max-bytes]').forEach(input => {
+  const maxBytes = Number(input.dataset.maxBytes);
+  const maxFiles = Number(input.dataset.maxFiles || 1);
+  const megabytes = maxBytes / (1024 * 1024);
+  const oversizeMessage = input.dataset.oversizeMessage || `超过 ${megabytes} MB 上限，请选择较小的文件。`;
+  const existing = Number(input.dataset.existingFiles || 0);
+  let files = Array.from(input.files);
+  let canSetFiles = false;
+  if (input.multiple) {
+    try {
+      input.files = new DataTransfer().files;
+      canSetFiles = true;
+    } catch {
+      // 较旧的浏览器仍可用原生控件进行一次多选。
+    }
+  }
+
+  const list = document.createElement('ul');
+  list.className = 'selected-files';
+  list.id = input.id + '-selected-files';
+  list.setAttribute('aria-label', '待上传文件');
+  list.setAttribute('aria-live', 'polite');
+  const status = document.createElement('p');
+  status.className = 'upload-selection-status';
+  status.id = input.id + '-file-status';
+  status.setAttribute('role', 'status');
+  const descriptions = input.getAttribute('aria-describedby');
+  const serverInvalid = input.getAttribute('aria-invalid') === 'true';
+  input.setAttribute('aria-describedby', [descriptions, list.id, status.id].filter(Boolean).join(' '));
+  input.after(list, status);
+
+  function syncInput() {
+    if (canSetFiles) {
+      const selection = new DataTransfer();
+      files.forEach(file => selection.items.add(file));
+      input.files = selection.files;
+    }
+  }
+
+  function renderFiles(missingError = '') {
+    const kept = existing - input.form.querySelectorAll('[data-remove-file]:checked').length +
+      input.form.querySelectorAll('[data-retain-file]:checked').length;
+    const count = kept + files.length;
+    const limitError = count > maxFiles ? `已有及待上传的文件合计最多 ${maxFiles} 份。` : '';
+    let fileError = '';
+    list.replaceChildren();
+    files.forEach((file, index) => {
+      const row = document.createElement('li');
+      const details = document.createElement('div');
+      const name = document.createElement('span');
+      name.textContent = file.name;
+      details.append(name);
+      if (file.size > maxBytes || file.size === 0) {
+        const message = document.createElement('small');
+        message.className = 'field-error';
+        message.textContent = file.size === 0 ? '文件为空，请重新选择。' : oversizeMessage;
+        details.append(message);
+        fileError = message.textContent;
+      }
+      row.append(details);
+      if (canSetFiles || !input.multiple) {
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'button secondary';
+        remove.textContent = '移除';
+        remove.setAttribute('aria-label', `移除 ${file.name}`);
+        remove.addEventListener('click', () => {
+          files.splice(index, 1);
+          if (!canSetFiles) input.value = '';
+          syncInput();
+          renderFiles();
+          input.focus();
+        });
+        row.append(remove);
+      }
+      list.append(row);
+    });
+    const error = limitError || fileError || missingError;
+    const selected = files.length ? `已选择 ${files.length} 份待上传文件。` : '';
+    status.textContent = error ? (limitError || missingError || (input.multiple ? '请移除列表中标记有错误的文件。' : '')) :
+      selected + (input.multiple && canSetFiles ? '可一次多选，也可分批添加。' : '');
+    if (error || serverInvalid) input.setAttribute('aria-invalid', 'true');
+    else input.removeAttribute('aria-invalid');
+    status.classList.toggle('field-error', Boolean(error));
+    input.setCustomValidity(error);
+  }
+
+  input.addEventListener('invalid', () => {
+    if (input.validity.valueMissing && input.dataset.requiredMessage) renderFiles(input.dataset.requiredMessage);
+  });
+  input.addEventListener('change', () => {
+    const picked = Array.from(input.files);
+    files = input.multiple && canSetFiles ? files.concat(picked) : picked;
+    syncInput();
+    renderFiles();
+  });
+  input.form.addEventListener('change', event => {
+    if (event.target.matches('[data-remove-file], [data-retain-file]')) renderFiles();
+  });
+  syncInput();
+  renderFiles();
+});
+
 document.querySelectorAll('form[data-upload-form]').forEach(form => {
   form.addEventListener('submit', event => {
     if (form.checkValidity()) {
@@ -35,7 +218,7 @@ document.querySelectorAll('form[data-upload-form]').forEach(form => {
         }
         form.dataset.submitting = '1';
         form.querySelector('[data-import-errors]').hidden = true;
-        if (form.elements.mode.value === 'create' && window.fetch && window.TextDecoderStream && window.ReadableStream) {
+        if (form.elements.mode.value !== 'update' && window.fetch && window.TextDecoderStream && window.ReadableStream) {
           event.preventDefault();
           showStudentImportProgress(form);
         } else {
@@ -88,7 +271,7 @@ async function showStudentImportProgress(form) {
         }
         bar.max = step.total;
         bar.value = step.completed;
-        label.textContent = `已处理 ${step.completed} / ${step.total} 个初始密码` +
+        label.textContent = `已处理 ${step.completed} / ${step.total} 条学生资料` +
           (step.completed === step.total ? '，正在生成预览…' : '');
       }
     }
@@ -329,9 +512,28 @@ document.querySelectorAll('[data-tenure-delete-form]').forEach(form => {
   });
 });
 
-document.querySelector('[data-select-students]')?.addEventListener('change', event => {
-  document.querySelectorAll('input[name="ids"]').forEach(box => { box.checked = event.target.checked; });
-});
+const studentSelection = document.querySelector('[data-student-selection]');
+if (studentSelection) {
+  const currentPage = studentSelection.querySelector('[data-select-students]');
+  const allPages = studentSelection.querySelector('[data-select-filtered]');
+  const rows = Array.from(studentSelection.querySelectorAll('input[name="ids"]'));
+  let selected = rows.map(box => box.checked);
+  function refreshSelection() {
+    currentPage.checked = rows.length > 0 && (allPages.checked || selected.every(Boolean));
+    currentPage.indeterminate = !allPages.checked && !currentPage.checked && selected.some(Boolean);
+    currentPage.disabled = allPages.checked || rows.length === 0;
+    rows.forEach((box, index) => {
+      box.checked = allPages.checked || selected[index];
+      box.disabled = allPages.checked;
+    });
+  }
+  studentSelection.addEventListener('change', event => {
+    if (event.target === currentPage) selected.fill(currentPage.checked);
+    else if (rows.includes(event.target)) selected = rows.map(box => box.checked);
+    refreshSelection();
+  });
+  refreshSelection();
+}
 const filterDropdowns = Array.from(document.querySelectorAll('[data-filter-dropdown]'));
 filterDropdowns.forEach(dropdown => {
   const summary = dropdown.querySelector('summary');
@@ -394,6 +596,35 @@ const markStudentFilterDirty = event => {
 };
 studentFilterForm?.addEventListener('input', markStudentFilterDirty);
 studentFilterForm?.addEventListener('change', markStudentFilterDirty);
+if (studentFilterForm) {
+  const keyword = studentFilterForm.elements.q;
+  const clear = studentFilterForm.querySelector('[data-clear-student-keyword]');
+  const refreshClear = () => { clear.hidden = !keyword.value; };
+  keyword.addEventListener('input', refreshClear);
+  clear.addEventListener('click', () => {
+    keyword.value = '';
+    keyword.focus();
+    keyword.dispatchEvent(new Event('input', {bubbles: true}));
+  });
+  refreshClear();
+}
+document.querySelectorAll('[data-activity-filter]').forEach(form => {
+  const year = form.elements.year;
+  const month = form.elements.month_number;
+  const updateMonths = () => {
+    const limit = year.value === form.dataset.currentYear ? Number(form.dataset.currentMonth) : 12;
+    Array.from(month.options).forEach(option => { option.disabled = Number(option.value) > limit; });
+    if (Number(month.value) > limit) month.value = String(limit);
+  };
+  year.addEventListener('change', updateMonths);
+  updateMonths();
+});
+document.querySelectorAll('[data-activity-heatmap]').forEach(calendar => {
+  const selected = calendar.querySelector('.is-selected-month');
+  if (selected && calendar.scrollWidth > calendar.clientWidth) {
+    calendar.scrollLeft = selected.getBoundingClientRect().left - calendar.getBoundingClientRect().left - 20;
+  }
+});
 const sidebarGroups = Array.from(document.querySelectorAll('[data-nav-group]'));
 const sidebarStorageKey = `gradconnect.sidebar.v1.${document.body.dataset.navRole || 'default'}`;
 let sidebarPreferences = {};
@@ -605,4 +836,60 @@ document.querySelectorAll('[data-inbox-topic-read]').forEach(form => {
   };
   document.addEventListener('visibilitychange', acknowledge);
   acknowledge();
+});
+
+document.querySelectorAll('[data-application-province]').forEach(province => {
+  const form = province.form;
+  const city = form.elements.city;
+  const overseasDestination = form.querySelector('[data-overseas-destination]');
+  const emptyOption = city.options[0];
+  const citiesByProvince = new Map(Array.from(city.querySelectorAll('optgroup'),
+    group => [group.label, Array.from(group.children)]));
+  const updateCities = () => {
+    const selectedCity = city.value;
+    const options = citiesByProvince.get(province.value) || [];
+    city.replaceChildren(emptyOption, ...options);
+    city.disabled = !province.value;
+    city.value = options.length === 1 ? options[0].value : '';
+    if (options.some(option => option.value === selectedCity)) city.value = selectedCity;
+    if (overseasDestination) {
+      const isOverseas = province.value === overseasDestination.dataset.overseasDestination;
+      overseasDestination.closest('.field').hidden = !isOverseas;
+      overseasDestination.disabled = !isOverseas;
+      overseasDestination.required = isOverseas;
+    }
+  };
+  province.addEventListener('change', updateCities);
+  updateCities();
+});
+
+document.querySelectorAll('[data-native-date]').forEach(field => {
+  const text = field.querySelector('input');
+  const picker = document.createElement('input');
+  picker.type = field.dataset.nativeDate;
+  if (picker.type !== field.dataset.nativeDate) return;
+  picker.className = 'application-date-picker';
+  picker.tabIndex = -1;
+  picker.setAttribute('aria-label', field.dataset.pickerLabel);
+  const control = document.createElement('span');
+  control.className = 'application-date-control';
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'application-date-button';
+  button.textContent = field.dataset.pickerLabel;
+  button.setAttribute('aria-label', `${field.dataset.pickerLabel}（${text.labels[0]?.textContent.trim().replace(/\*$/, '') || ''}）`);
+  const syncPicker = () => { picker.value = text.value.trim().replace(' ', 'T'); };
+  text.addEventListener('input', syncPicker);
+  const syncText = () => { text.value = picker.value.replace('T', ' '); };
+  picker.addEventListener('input', syncText);
+  picker.addEventListener('change', syncText);
+  button.addEventListener('click', () => {
+    syncPicker();
+    try { picker.showPicker(); }
+    catch (_) { picker.focus(); }
+  });
+  if (typeof picker.showPicker !== 'function') control.classList.add('use-native-input');
+  syncPicker();
+  control.append(button, picker);
+  field.append(control);
 });

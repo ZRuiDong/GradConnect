@@ -142,14 +142,14 @@ def main():
             for category in ServiceGuide.Category.values:
                 assert first.request('/guides/?category='+category+'&page=2')[0] == 200
             passed('所有通知类别与指南类别都能筛选，分类结果具有多页测试数据')
-            notice=Notification.objects.filter(created_by__username='qa_admin',status='withdrawn').exclude(attachment='').first()
+            notice=Notification.objects.filter(created_by__username='qa_admin',status='withdrawn').filter(attachments__isnull=False).distinct().first()
             assert first.request(f'/notifications/{notice.pk}/')[0] == 404
             assert first.request(f'/notifications/{notice.pk}/file/')[0] == 404
             assert admin.request(f'/notifications/{notice.pk}/')[0] == 200
             passed('已撤下通知及附件学生不可访问，管理员仍可核对')
             seen=set()
-            for item in Notification.objects.filter(created_by__username='qa_admin',status='published').exclude(attachment=''):
-                extension=Path(item.attachment.name).suffix
+            for item in Notification.objects.filter(created_by__username='qa_admin',status='published').filter(attachments__isnull=False).distinct():
+                extension=Path(item.attachments.first().original_name).suffix
                 if extension in seen:
                     continue
                 response=first.request(f'/notifications/{item.pk}/file/')

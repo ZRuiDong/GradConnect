@@ -199,10 +199,10 @@ class StudentInformationTests(TestCase):
         self.assertEqual(len(response.context["page_obj"]), 5)
         self.assertEqual(response.context["querystring"].count("student_class="), 2)
 
-    def test_id_masked_in_list_and_preview_only_admin_detail_shows_full(self):
+    def test_id_number_is_omitted_from_list_and_admin_detail_shows_full_number(self):
         page = self.client.get(reverse("account_list"))
         self.assertNotContains(page, self.student.id_number)
-        self.assertContains(page, self.student.masked_id_number)
+        self.assertNotContains(page, self.student.masked_id_number)
         self.assertContains(self.client.get(reverse("account_detail", args=[self.student.pk])), self.student.id_number)
         self.assertEqual(page["Cache-Control"], "private, no-store")
 
@@ -497,6 +497,25 @@ class StudentInformationTests(TestCase):
         self.assertEqual(response.status_code, 302)
         self.other.refresh_from_db()
         self.assertTrue(self.other.check_password("Reset!Maple2026"))
+
+    def test_bulk_archive_uses_filtered_students_across_pages_and_keeps_records(self):
+        additional = User.objects.create_user(username="000004", full_name="同班学生", student_class=self.student.student_class)
+        record = self.tenure()
+        response = self.client.post(reverse("account_delete_prepare"),
+            {"selection_mode": "all", "operation": "archive"}, query_params={"student_class": self.student.student_class, "per_page": 1})
+        self.assertEqual(response.status_code, 302)
+        self.assertContains(self.client.get(response.url), "核对归档学生名单")
+        self.assertTrue(User.objects.get(pk=self.student.pk).is_active)
+        confirmed = self.client.post(response.url, {"confirmed": "on", "operation": "delete"}, follow=True)
+        self.assertContains(confirmed, "已归档并停用 2 名学生")
+        for student in [self.student, additional]:
+            student.refresh_from_db()
+            self.assertTrue(student.is_archived)
+            self.assertFalse(student.is_active)
+            self.assertEqual(student.enrollment_status, User.EnrollmentStatus.ENROLLED)
+        self.other.refresh_from_db()
+        self.assertFalse(self.other.is_archived)
+        self.assertTrue(CadreTenure.objects.filter(pk=record.pk).exists())
 
     def test_bulk_delete_filtered_across_pages_keeps_unmatched_and_ignores_forged_confirm_ids(self):
         User.objects.bulk_create([User(username=f"bulk-{index:04}", full_name="批量学生", student_class="待处理班") for index in range(1500)], batch_size=200)

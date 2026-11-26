@@ -4,28 +4,41 @@ from datetime import date
 from django import forms
 from django.contrib.auth.forms import AuthenticationForm, UserCreationForm
 from django.core.exceptions import ValidationError
-from django.core.files.uploadedfile import UploadedFile
-from .models import User, CadreTenure, PolicyRevision, Leave, FAQ, Video, Notification, ServiceGuide, GuideAttachment, InquiryCategory, Registration
-from .uploads import (GUIDE_MAX_ATTACHMENTS, validate_guide_upload, REGISTRATION_FILE_TYPES, validate_application_file_size,
-                      validate_registration_upload, NOTIFICATION_FILE_TYPES, validate_notification_upload)
-from .widgets import DropdownCheckboxSelect
+from django.core.validators import RegexValidator
+from .models import User, CadreTenure, PolicyRevision, Leave, FAQ, Video, Notification, ServiceGuide, GuideAttachment, InquiryCategory, Registration, StudentImportBatch
+from .regions import CITIES_BY_PROVINCE, OVERSEAS
+from .uploads import (MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, NOTIFICATION_FILE_TYPES, REGISTRATION_FILE_TYPES,
+                      validate_application_file_size, validate_guide_upload, validate_notification_upload,
+                      validate_previewable_upload, validate_registration_upload)
+from .widgets import ApplicationDateInput, DropdownCheckboxSelect
 
 
-def validate_upload(value, kind):
-    if not isinstance(value, UploadedFile):
-        return value
-    limit = 20 if kind == "pdf" else 500
-    if value.size > limit * 1024 * 1024:
-        raise ValidationError(f"文件大小不能超过 {limit} MB。")
-    if Path(value.name).suffix.lower() != f".{kind}":
-        raise ValidationError(f"请上传 {kind.upper()} 格式文件。")
-    head = value.read(16)
-    value.seek(0)
-    if kind == "pdf" and not head.startswith(b"%PDF-"):
-        raise ValidationError("文件内容不是有效的 PDF。")
-    if kind == "mp4" and head[4:8] != b"ftyp":
-        raise ValidationError("文件内容不是有效的 MP4 容器。")
-    return value
+VIDEO_MAX_FILE_BYTES = 500 * 1024 * 1024
+ATTENDANCE_MAX_FILE_BYTES = 2 * 1024 * 1024
+
+
+PHONE_SEPARATOR = r"[ \-]?"
+CHINA_COUNTRY_CODE = rf"(?:\+86|0086){PHONE_SEPARATOR}"
+MOBILE_PHONE = rf"(?:{CHINA_COUNTRY_CODE})?1[3-9][0-9](?:{PHONE_SEPARATOR}[0-9]{{4}}){{2}}"
+CHINA_AREA_CODE = r"(?:10|2[0-9]|[3-9][0-9]{2})"
+LANDLINE_AREA = rf"(?:0{CHINA_AREA_CODE}|\(0{CHINA_AREA_CODE}\)){PHONE_SEPARATOR}"
+CHINA_INTERNATIONAL_AREA = rf"{CHINA_COUNTRY_CODE}(?:0?{CHINA_AREA_CODE}|\(0?{CHINA_AREA_CODE}\)){PHONE_SEPARATOR}"
+LANDLINE_PHONE = rf"(?:{LANDLINE_AREA}|{CHINA_INTERNATIONAL_AREA})?[1-9][0-9]{{6,7}}(?: *(?:转|[xX#\-]) *[0-9]{{1,6}})?"
+SERVICE_PHONE = rf"[48]00{PHONE_SEPARATOR}[0-9]{{3}}{PHONE_SEPARATOR}[0-9]{{4}}"
+INTERNATIONAL_PHONE = rf"(?:\+|00)(?!86)[1-9](?:{PHONE_SEPARATOR}[0-9]){{6,14}}"
+PHONE_PATTERN = rf"(?:{MOBILE_PHONE}|{LANDLINE_PHONE}|{SERVICE_PHONE}|{INTERNATIONAL_PHONE})"
+PHONE_HINT = "例如 13800138000、0571-12345678 或 +86 13800138000。境外号码请带国家或地区代码。"
+validate_phone_number = RegexValidator(rf"\A{PHONE_PATTERN}\Z",
+    "联系电话格式有误。" + PHONE_HINT, code="invalid_phone")
+
+
+class PhoneField(forms.CharField):
+    default_validators = [validate_phone_number]
+    widget = forms.TextInput(attrs={"type": "tel", "pattern": rf" *{PHONE_PATTERN} *", "title": PHONE_HINT})
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault("help_text", PHONE_HINT)
+        super().__init__(**kwargs)
 
 
 class LoginForm(AuthenticationForm):
@@ -200,12 +213,12 @@ class StudentUpdateRowForm(StudentProfileMixin, forms.ModelForm):
 
 
 class StudentImportForm(forms.Form):
-    mode = forms.ChoiceField(label="导入方式", required=False, initial="create", choices=[("create", "新增学生账号及资料"),
-        ("update", "补充 / 更新已有学生资料（保留密码、权限和登录状态）")])
+    mode = forms.ChoiceField(required=False, initial=StudentImportBatch.Mode.MERGE,
+        choices=StudentImportBatch.Mode.choices, widget=forms.HiddenInput)
     file = forms.FileField(
         label="学生信息 CSV",
-        widget=forms.FileInput(attrs={"accept": ".csv"}),
-        help_text=f"UTF-8 CSV，单次最多 {STUDENT_IMPORT_MAX_ROWS} 人、5 MB。新增须填写初始密码；更新可只保留学号和要修改的列，初始密码列须删除或留空。",
+        widget=forms.FileInput(attrs={"accept": ".csv", "data-max-bytes": STUDENT_IMPORT_MAX_BYTES}),
+        help_text=f"UTF-8 CSV，单次最多 {STUDENT_IMPORT_MAX_ROWS} 人、5 MB。学号须填写，匹配已有学生时只更新有填写的资料。",
     )
 
     def clean_file(self):
@@ -215,11 +228,11 @@ class StudentImportForm(forms.Form):
         return value
 
     def clean_mode(self):
-        return self.cleaned_data.get("mode") or "create"
+        return self.cleaned_data.get("mode") or StudentImportBatch.Mode.MERGE
 
 
 class StudentRosterUploadForm(forms.Form):
-    file = forms.FileField(label="Excel名单", widget=forms.FileInput(attrs={"accept": ".xlsx,.xls"}),
+    file = forms.FileField(label="Excel名单", widget=forms.FileInput(attrs={"accept": ".xlsx,.xls", "data-max-bytes": STUDENT_IMPORT_MAX_BYTES}),
         help_text="支持.xlsx和.xls，单次最多2000行、5 MB；学号列建议使用文本格式，姓名必须与账号一致。")
 
     def clean_file(self):
@@ -229,26 +242,81 @@ class StudentRosterUploadForm(forms.Form):
         return value
 
 
-class NotificationForm(forms.ModelForm):
-    class Meta:
-        model = Notification
-        fields = ["title", "category", "summary", "body", "attachment"]
-        labels = {"attachment": "通知附件"}
-        widgets = {"body": forms.Textarea(attrs={"rows": 12}),
-                   "attachment": forms.ClearableFileInput(attrs={"accept": ",".join(NOTIFICATION_FILE_TYPES)})}
-        help_texts = {"attachment": "支持 Word、Excel、PDF、JPG/PNG/GIF/WebP/BMP 图片、PPT、TXT、CSV、ZIP，最多 20 MB。PDF 和图片可在线查看，其他格式下载后查看。"}
+class MultipleFileInput(forms.FileInput):
+    allow_multiple_selected = True
 
-    def clean_attachment(self):
-        value = self.cleaned_data.get("attachment")
-        if isinstance(value, UploadedFile):
-            validate_notification_upload(value)
-        return value
+
+class AttachmentsField(forms.FileField):
+    widget = MultipleFileInput
+    default_error_messages = {"required": "请至少上传一份申请附件。"}
+
+    def __init__(self, *, accept="", **kwargs):
+        super().__init__(**kwargs)
+        self.widget.attrs.update({
+            "data-max-bytes": MAX_ATTACHMENT_BYTES,
+            "data-max-files": MAX_ATTACHMENTS,
+            "data-required-message": self.error_messages["required"],
+        })
+        if accept:
+            self.widget.attrs["accept"] = accept
+
+    def clean(self, data, initial=None):
+        values = data if isinstance(data, (tuple, list)) else ([data] if data else [])
+        if not values and self.required:
+            raise ValidationError(self.error_messages["required"], code="required")
+        if len(values) > MAX_ATTACHMENTS:
+            raise ValidationError(f"最多上传 {MAX_ATTACHMENTS} 个附件。")
+        valid_files, errors = [], []
+        clean_file = super().clean
+        for value in values:
+            try:
+                valid_files.append(clean_file(value, initial))
+            except ValidationError as exc:
+                errors.extend(f"“{value.name}”：{message}" for message in exc.messages)
+        if errors:
+            raise ValidationError(errors)
+        return valid_files
+
+
+class EditableAttachmentsForm(forms.ModelForm):
+    remove_attachments = forms.ModelMultipleChoiceField(label="移除已有附件", required=False,
+        queryset=GuideAttachment.objects.none(), widget=forms.CheckboxSelectMultiple)
+    content_field = None
+
+    def __init__(self, *args, attachment_owner=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        owner = attachment_owner if attachment_owner is not None else self.instance
+        self.existing_attachments = owner.attachments.all() if owner.pk else self.fields["remove_attachments"].queryset
+        count = len(self.existing_attachments)
+        self.fields["attachments"].widget.attrs["data-existing-files"] = count
+        if count:
+            self.fields["remove_attachments"].queryset = self.existing_attachments
+            self.fields["remove_attachments"].widget.attrs["data-remove-file"] = "true"
+        else:
+            self.fields.pop("remove_attachments")
 
     def clean(self):
         data = super().clean()
-        if not data.get("body") and not data.get("attachment"):
-            raise ValidationError("请填写通知正文或上传附件。")
+        retained = len(self.existing_attachments) - len(data.get("remove_attachments", []))
+        if "attachments" in data:
+            count = retained + len(data["attachments"])
+            if count > MAX_ATTACHMENTS:
+                self.add_error("attachments", f"保留与新增附件合计最多 {MAX_ATTACHMENTS} 份，可先勾选移除旧附件。")
+            if self.content_field and not count and not data.get("body"):
+                raise ValidationError(f"请填写{self.content_field}正文或上传附件。")
         return data
+
+
+class NotificationForm(EditableAttachmentsForm):
+    content_field = "通知"
+    attachments = AttachmentsField(label="通知附件", required=False, validators=[validate_notification_upload],
+        accept=",".join(NOTIFICATION_FILE_TYPES),
+        help_text="支持 Word、Excel、PDF、常见图片、PPT、TXT、CSV、ZIP。附件合计最多 10 份，每份最多 20 MB。")
+
+    class Meta:
+        model = Notification
+        fields = ["title", "category", "summary", "body"]
+        widgets = {"body": forms.Textarea(attrs={"rows": 12})}
 
 
 class NotificationFilterForm(forms.Form):
@@ -265,21 +333,16 @@ class NotificationFilterForm(forms.Form):
             self.fields.pop("status")
 
 
-class PolicyForm(forms.ModelForm):
+class PolicyForm(EditableAttachmentsForm):
+    content_field = "制度"
+    attachments = AttachmentsField(label="制度附件", required=False, validators=[validate_previewable_upload],
+        help_text="文件格式不限。附件合计最多 10 份，每份最多 20 MB。PDF 和常见图片可在线查看，其余文件可下载。")
     category = forms.ChoiceField(label="制度类别", choices=[("", "请选择制度类别"), *PolicyRevision.Category.choices])
+
     class Meta:
         model = PolicyRevision
-        fields = ["title", "category", "summary", "body", "attachment"]
-        widgets = {"body": forms.Textarea(attrs={"rows": 10}), "attachment": forms.FileInput(attrs={"accept": ".pdf"})}
-
-    def clean_attachment(self):
-        return validate_upload(self.cleaned_data.get("attachment"), "pdf")
-
-    def clean(self):
-        data = super().clean()
-        if not data.get("body") and not data.get("attachment"):
-            raise ValidationError("请填写制度正文或上传 PDF 附件。")
-        return data
+        fields = ["title", "category", "summary", "body"]
+        widgets = {"body": forms.Textarea(attrs={"rows": 10})}
 
 
 class StudentIdentityForm(forms.ModelForm):
@@ -292,44 +355,57 @@ class StudentIdentityForm(forms.ModelForm):
         self.order_fields(["account_name", "account_number", *self.fields])
 
 
-class MultipleFileInput(forms.ClearableFileInput):
-    allow_multiple_selected = True
+class ApplicationRegionForm(StudentIdentityForm):
+    province = forms.ChoiceField(label="省份 / 地区",
+        choices=[("", "请选择省份 / 地区"), *((name, name) for name in CITIES_BY_PROVINCE)],
+        widget=forms.Select(attrs={"data-application-province": ""}))
+    city = forms.ChoiceField(label="城市",
+        choices=[("", "请选择城市"), *((name, [(city, city) for city in cities]) for name, cities in CITIES_BY_PROVINCE.items())],
+        widget=forms.Select(attrs={"data-application-city": ""}))
+
+    def clean(self):
+        data = super().clean()
+        province, city = data.get("province"), data.get("city")
+        if province and city and city not in CITIES_BY_PROVINCE[province]:
+            self.add_error("city", "请选择该省份或地区下的城市。")
+        return data
 
 
-class ApplicationFilesField(forms.FileField):
-    widget = MultipleFileInput
-    default_error_messages = {"required": "请至少上传一份申请附件。"}
-
-    def clean(self, data, initial=None):
-        values = data if isinstance(data, (tuple, list)) else ([data] if data else [])
-        if not values and self.required:
-            raise ValidationError(self.error_messages["required"], code="required")
-        if len(values) > 10:
-            raise ValidationError("每份申请最多上传 10 个附件。")
-        clean_file = super().clean
-        return [clean_file(value, initial) for value in values]
+APPLICATION_TIME_ERROR = {"invalid": "请输入有效的日期和时间，格式为 YYYY-MM-DD HH:mm。"}
 
 
-class LeaveForm(StudentIdentityForm):
-    province = forms.CharField(label="去往省份 / 直辖市", min_length=2, max_length=40, help_text="例如：浙江省、上海市。")
-    city = forms.CharField(label="去往城市", min_length=2, max_length=40, help_text="例如：杭州市；直辖市请填写对应城市名。")
+class LeaveForm(ApplicationRegionForm):
+    destination_detail = forms.CharField(label="境外目的地", max_length=100, required=False,
+        help_text="选择境外时，请填写国家或地区及城市。",
+        widget=forms.TextInput(attrs={"data-overseas-destination": OVERSEAS}))
     tutor_signature = forms.ChoiceField(label="是否导师本人线下签字", choices=Leave._meta.get_field("tutor_signature").choices,
         widget=forms.RadioSelect)
-    attachments = ApplicationFilesField(label="请假佐证材料", validators=[validate_application_file_size],
-        error_messages={"required": "请至少上传一份请假佐证材料。"},
-        help_text="每次提交请上传 1 至 10 份佐证材料，文件格式不限，每份最多 20 MB。")
+    contact = PhoneField(label="联系电话", max_length=40)
+    attachments = AttachmentsField(label="请假附件（请假单）", validators=[validate_application_file_size],
+        error_messages={"required": "请假必须要上传请假单"},
+        help_text="请上传请假单，可一并上传其他佐证材料。文件格式不限，合计最多 10 份，每份最多 20 MB。")
 
     class Meta:
         model = Leave
         fields = ["kind", "reason", "starts_at", "ends_at", "province", "city", "contact", "tutor_signature"]
-        widgets = {"starts_at": forms.DateTimeInput(format="%Y-%m-%dT%H:%M", attrs={"type": "datetime-local"}),
-                   "ends_at": forms.DateTimeInput(format="%Y-%m-%dT%H:%M", attrs={"type": "datetime-local"}),
+        widgets = {"starts_at": ApplicationDateInput(), "ends_at": ApplicationDateInput(),
                    "reason": forms.Textarea(attrs={"rows": 5})}
+        error_messages = {"starts_at": APPLICATION_TIME_ERROR, "ends_at": APPLICATION_TIME_ERROR}
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["province"].label = "去往省份 / 地区"
+        self.fields["city"].label = "去往城市"
+        self.fields["starts_at"].help_text = "补请假可选择今天以前的开始时间。"
+        self.order_fields(["account_name", "account_number", "kind", "reason", "starts_at", "ends_at", "province", "city",
+                           "destination_detail", "contact", "tutor_signature", "attachments"])
 
     def clean(self):
         data = super().clean()
         if data.get("starts_at") and data.get("ends_at") and data["ends_at"] <= data["starts_at"]:
             self.add_error("ends_at", "结束时间必须晚于开始时间。")
+        if data.get("province") == OVERSEAS and data.get("destination_detail") == "":
+            self.add_error("destination_detail", "请填写境外目的地的国家或地区及城市。")
         return data
 
 
@@ -339,10 +415,10 @@ class LeaveFilterForm(forms.Form):
     status = forms.ChoiceField(label="办理状态", required=False,
                                choices=[("", "全部状态"), *Leave.Status.choices])
     start_date = forms.DateField(label="开始日期", required=False, input_formats=["%Y-%m-%d"],
-                                 widget=forms.DateInput(format="%Y-%m-%d", attrs={"type": "date"}),
+                                 widget=ApplicationDateInput(with_time=False),
                                  error_messages={"invalid": "请输入有效的开始日期（YYYY-MM-DD）。"})
     end_date = forms.DateField(label="结束日期", required=False, input_formats=["%Y-%m-%d"],
-                               widget=forms.DateInput(format="%Y-%m-%d", attrs={"type": "date"}),
+                               widget=ApplicationDateInput(with_time=False),
                                error_messages={"invalid": "请输入有效的结束日期（YYYY-MM-DD）。"})
 
     def clean(self):
@@ -354,6 +430,8 @@ class LeaveFilterForm(forms.Form):
 
 class MessageForm(forms.Form):
     body = forms.CharField(label="留言内容", max_length=5000, widget=forms.Textarea(attrs={"rows": 5}))
+    attachments = AttachmentsField(label="图片和文件", required=False, validators=[validate_previewable_upload],
+        help_text="每条消息最多 10 份附件，每份最多 20 MB。")
 
 
 class ConversationForm(MessageForm):
@@ -376,7 +454,7 @@ class InquiryFilterForm(forms.Form):
 
 class FAQFilterForm(InquiryFilterForm):
     status = forms.ChoiceField(label="发布状态", required=False,
-        choices=[("", "全部状态"), ("draft", "草稿"), ("published", "已发布"), ("withdrawn", "已撤销")])
+        choices=[("published", "已发布"), ("draft", "草稿"), ("withdrawn", "已撤回")])
 
     def __init__(self, *args, user=None, **kwargs):
         super().__init__(*args, **kwargs)
@@ -408,10 +486,24 @@ class VideoMetadataForm(forms.ModelForm):
 class VideoForm(VideoMetadataForm):
     class Meta(VideoMetadataForm.Meta):
         fields = ["title", "category", "description", "file"]
-        widgets = {**VideoMetadataForm.Meta.widgets, "file": forms.FileInput(attrs={"accept": ".mp4,video/mp4"})}
+        widgets = {**VideoMetadataForm.Meta.widgets, "file": forms.FileInput(attrs={
+            "accept": ".mp4,video/mp4",
+            "data-max-bytes": VIDEO_MAX_FILE_BYTES,
+            "data-oversize-message": "视频超过 500 MB 上限，请压缩视频或选择较小的文件。",
+        })}
+        error_messages = {"file": {"required": "请选择要上传的 MP4 视频。", "empty": "视频文件为空，请重新选择。"}}
 
     def clean_file(self):
-        return validate_upload(self.cleaned_data.get("file"), "mp4")
+        value = self.cleaned_data["file"]
+        if value.size > VIDEO_MAX_FILE_BYTES:
+            raise ValidationError(f"“{value.name}”超过 500 MB 上限，请压缩视频或选择较小的文件。", code="file_too_large")
+        if Path(value.name).suffix.lower() != ".mp4":
+            raise ValidationError("请上传 MP4 格式文件。")
+        head = value.read(16)
+        value.seek(0)
+        if head[4:8] != b"ftyp":
+            raise ValidationError("文件内容不是有效的 MP4 容器。")
+        return value
 
 
 class PolicyFilterForm(forms.Form):
@@ -426,34 +518,22 @@ class VideoFilterForm(forms.Form):
     category = forms.ChoiceField(label="视频类别", required=False, choices=[("", "全部类别"), *Video.Category.choices])
 
 
-class MultipleFileField(forms.FileField):
-    def __init__(self, *args, **kwargs):
-        kwargs.setdefault("widget", MultipleFileInput(attrs={"accept": ".xls,.xlsx,.doc,.docx,.pdf"}))
-        super().__init__(*args, **kwargs)
-
-    def clean(self, data, initial=None):
-        if not data:
-            return []
-        values = data if isinstance(data, (list, tuple)) else [data]
-        if len(values) > GUIDE_MAX_ATTACHMENTS:
-            raise ValidationError(f"每份指南最多保留 {GUIDE_MAX_ATTACHMENTS} 个附件。")
-        return [super(MultipleFileField, self).clean(value, initial) for value in values]
-
-
-class RegistrationForm(StudentIdentityForm):
-    attachments = ApplicationFilesField(label="申请附件", validators=[validate_registration_upload],
-        widget=MultipleFileInput(attrs={"accept": ",".join(REGISTRATION_FILE_TYPES)}),
+class RegistrationForm(ApplicationRegionForm):
+    attachments = AttachmentsField(label="申请附件", validators=[validate_registration_upload],
+        accept=",".join(REGISTRATION_FILE_TYPES),
         help_text='可去<a href="/guides/">办事指南（业务流程）模块</a>寻找申请模板。至少上传 1 份，最多 10 份；支持 JPG/PNG、Word、Excel、PDF，每份最多 20 MB。')
     has_dorm = forms.TypedChoiceField(label="是否有校内宿舍", choices=[("", "请选择"), ("yes", "是"), ("no", "否")],
         coerce=lambda value: value == "yes", empty_value=None, widget=forms.RadioSelect)
+    contact = PhoneField(label="本人联系电话", max_length=100)
+    emergency_contact = PhoneField(label="紧急联系人电话", max_length=100)
 
     class Meta:
         model = Registration
-        fields = ["starts_at", "ends_at", "employer", "position", "address", "contact", "emergency_name", "emergency_contact",
+        fields = ["starts_at", "ends_at", "employer", "position", "province", "city", "address", "contact", "emergency_name", "emergency_contact",
                   "rental_reason", "reason_detail", "has_dorm", "dorm_number"]
-        widgets = {"starts_at": forms.DateTimeInput(format="%Y-%m-%dT%H:%M", attrs={"type": "datetime-local"}),
-                   "ends_at": forms.DateTimeInput(format="%Y-%m-%dT%H:%M", attrs={"type": "datetime-local"}),
+        widgets = {"starts_at": ApplicationDateInput(), "ends_at": ApplicationDateInput(),
                    "reason_detail": forms.Textarea(attrs={"rows": 4})}
+        error_messages = {"starts_at": APPLICATION_TIME_ERROR, "ends_at": APPLICATION_TIME_ERROR}
 
     def __init__(self, *args, kind, source=None, **kwargs):
         self.kind = kind
@@ -462,7 +542,8 @@ class RegistrationForm(StudentIdentityForm):
         if source is not None:
             attachments = list(source.attachments.all())
             self.fields['retain_attachments'] = forms.MultipleChoiceField(label='保留原申请附件', required=False,
-                choices=[(str(item.pk), item.original_name) for item in attachments], widget=forms.CheckboxSelectMultiple,
+                choices=[(str(item.pk), item.original_name) for item in attachments],
+                widget=forms.CheckboxSelectMultiple(attrs={"data-retain-file": "true"}),
                 initial=[str(item.pk) for item in attachments], help_text='勾选的附件会沿用到新申请；取消勾选仅影响本次重提，原申请附件仍保留。')
             self.fields['attachments'].required = False
             self.fields['attachments'].help_text = '可保留原附件或上传新附件；合计至少1份、最多10份，每份最多20 MB。'
@@ -470,8 +551,8 @@ class RegistrationForm(StudentIdentityForm):
             for name in ["rental_reason", "reason_detail", "has_dorm", "dorm_number"]:
                 self.fields.pop(name)
             self.fields["employer"].required = self.fields["position"].required = True
-            self.fields["address"].label = "实习地址"
-            self.fields["contact"].label = "个人联系方式"
+            self.fields["address"].label = "实习详细地址"
+            self.fields["address"].help_text = "填写区县、街道及门牌号。境外请一并填写国家或地区及城市。"
             self.fields["attachments"].label = "实习申请附件"
         else:
             for name in ["employer", "position"]:
@@ -479,11 +560,11 @@ class RegistrationForm(StudentIdentityForm):
             self.fields["rental_reason"].required = True
             self.fields["reason_detail"].help_text = "租房原因选择“其他”时必填。"
             self.fields["address"].label = "租房详细地址（精确到户）"
-            self.fields["address"].help_text = "填写省市区、街道、小区、楼栋及房间号。"
+            self.fields["address"].help_text = "填写区县、街道、小区、楼栋及房间号。境外请一并填写国家或地区及城市。"
             self.fields["dorm_number"].help_text = "选择有校内宿舍时必填，例如：东区 3 栋 201。"
             self.fields["attachments"].label = "校外租房申请附件"
             self.order_fields(["account_name", "account_number", "rental_reason", "reason_detail", "starts_at", "ends_at",
-                "address", "contact", "emergency_name", "emergency_contact", "has_dorm", "dorm_number", "attachments"])
+                "province", "city", "address", "contact", "emergency_name", "emergency_contact", "has_dorm", "dorm_number", "attachments"])
 
     def clean(self):
         data = super().clean()
@@ -492,7 +573,7 @@ class RegistrationForm(StudentIdentityForm):
             uploaded = data.get('attachments', [])
             if not retained and not uploaded:
                 self.add_error('attachments', '请保留或上传至少一份申请附件。')
-            if len(retained)+len(uploaded) > 10:
+            if len(retained) + len(uploaded) > MAX_ATTACHMENTS:
                 self.add_error('attachments', '保留与新增附件合计最多10份。')
         if data.get("starts_at") and data.get("ends_at") and data["ends_at"] <= data["starts_at"]:
             self.add_error("ends_at", "结束时间必须晚于开始时间。")
@@ -523,31 +604,29 @@ class RegistrationReviewForm(forms.Form):
         return data
 
 
-class ServiceGuideForm(forms.ModelForm):
-    attachments = MultipleFileField(label="上传附件", required=False, validators=[validate_guide_upload],
-        help_text="可一次选择多个 Excel、Word 或 PDF 文件，每个最多 20 MB，每份指南最多 10 个附件。")
-    remove_attachments = forms.ModelMultipleChoiceField(label="移除已有附件", required=False,
-        queryset=GuideAttachment.objects.none(), widget=forms.CheckboxSelectMultiple)
+class ServiceGuideForm(EditableAttachmentsForm):
+    attachments = AttachmentsField(label="上传附件", required=False, validators=[validate_guide_upload],
+        accept=".xls,.xlsx,.doc,.docx,.pdf",
+        help_text="支持 Excel、Word 或 PDF，附件合计最多 10 份，每份最多 20 MB。")
 
     class Meta:
         model = ServiceGuide
         fields = ["title", "category", "owner", "contact", "office", "process"]
         widgets = {"process": forms.Textarea(attrs={"rows": 14})}
+        help_texts = {"contact": "填写电话、邮箱或联系说明。填写多项时可用分号隔开。" + PHONE_HINT}
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        if self.instance.pk and self.instance.attachments.exists():
-            self.fields["remove_attachments"].queryset = self.instance.attachments.all()
-        else:
-            self.fields.pop("remove_attachments")
-
-    def clean(self):
-        data = super().clean()
-        existing = self.instance.attachments.count() if self.instance.pk else 0
-        removed = len(data.get("remove_attachments", []))
-        if existing - removed + len(data.get("attachments", [])) > GUIDE_MAX_ATTACHMENTS:
-            raise ValidationError(f"每份指南最多保留 {GUIDE_MAX_ATTACHMENTS} 个附件，可先勾选移除旧附件。")
-        return data
+    def clean_contact(self):
+        contact = self.cleaned_data["contact"]
+        if self.instance.pk and contact == self.instance.contact.strip():
+            return contact
+        for entry in re.split(r"[、，,；;\n]|\s+/\s+", contact):
+            entry = entry.strip()
+            labelled_phone = re.search(r"(?:电话|手机(?:号)?|座机)\s*[:：]\s*(.*)$", entry)
+            if labelled_phone:
+                validate_phone_number(labelled_phone[1].strip())
+            elif re.match(r"[+0-9]|\([0-9]", entry) and "@" not in entry:
+                validate_phone_number(entry)
+        return contact
 
 
 class ServiceGuideFilterForm(forms.Form):
@@ -565,12 +644,12 @@ class ServiceGuideFilterForm(forms.Form):
 
 
 class AttendanceUploadForm(forms.Form):
-    file = forms.FileField(label="月度打卡 CSV", widget=forms.FileInput(attrs={"accept": ".csv"}),
+    file = forms.FileField(label="月度打卡 CSV", widget=forms.FileInput(attrs={"accept": ".csv", "data-max-bytes": ATTENDANCE_MAX_FILE_BYTES}),
                           help_text="UTF-8 CSV，表头：学号、姓名、月份、打卡记录、请假天数。月份为 YYYY-MM，打卡记录填写当月打卡天数，两种天数均填写非负整数。单次最多 5000 行、2 MB，可包含多个月份。")
 
     def clean_file(self):
         value = self.cleaned_data["file"]
-        if Path(value.name).suffix.lower() != ".csv" or value.size > 2 * 1024 * 1024:
+        if Path(value.name).suffix.lower() != ".csv" or value.size > ATTENDANCE_MAX_FILE_BYTES:
             raise ValidationError("请上传不超过 2 MB 的 CSV 文件。")
         return value
 

@@ -1,6 +1,7 @@
 """Student presence and daily aggregates; no raw navigation or playback log."""
 import calendar
 import logging
+from collections import Counter
 from datetime import date, timedelta
 from django import forms
 from django.db import DatabaseError, transaction
@@ -86,7 +87,7 @@ def attach_content_metrics(page, kind):
 
 class ActivityMonthForm(forms.Form):
     month = forms.DateField(label="活跃月份", input_formats=["%Y-%m"],
-        widget=forms.DateInput(format="%Y-%m", attrs={"type": "month", "min": "1900-01"}))
+        error_messages={"invalid": "请选择有效的年份和月份。"})
 
     def clean_month(self):
         value = self.cleaned_data["month"].replace(day=1)
@@ -95,22 +96,57 @@ class ActivityMonthForm(forms.Form):
         return value
 
 
+def activity_heatmap(year, selected_month, today, active_days, clicks_by_day):
+    first = date(year, 1, 1)
+    last = date(year, 12, 31)
+    start = first - timedelta(days=first.weekday())
+    weeks = (last - start).days // 7 + 1
+    cells = []
+    for index in range(weeks * 7):
+        day = start + timedelta(days=index)
+        if day.year != year:
+            cells.append(None)
+            continue
+        clicks = clicks_by_day[day]
+        active = day in active_days or clicks > 0
+        level = 3 if clicks >= 5 else 2 if clicks else int(active)
+        cells.append({"date": day, "active": active, "future": day > today, "level": level,
+                      "clicks": clicks, "selected": day.month == selected_month})
+    labels = [{"month": month, "column": (date(year, month, 1) - start).days // 7 + 1}
+              for month in range(1, 13, 2)]
+    return {"weeks": weeks, "cells": cells, "labels": labels}
+
+
 def student_activity_context(request, student):
     today = timezone.localdate()
-    form = ActivityMonthForm({"month": request.GET.get("month", today.strftime("%Y-%m"))})
+    selection = request.GET.get("month", today.strftime("%Y-%m"))
+    if "year" in request.GET or "month_number" in request.GET:
+        selection = f'{request.GET.get("year", "")}-{request.GET.get("month_number", "")}'
+    form = ActivityMonthForm({"month": selection})
     valid = form.is_valid()
     month = form.cleaned_data["month"] if valid else today.replace(day=1)
     length = calendar.monthrange(month.year, month.month)[1]
     end = min(today, month.replace(day=length))
-    days = set(student.activity_days.filter(day__gte=month, day__lte=end).values_list("day", flat=True)) if valid else set()
+    active_days = set()
+    clicks_by_day, kinds = Counter(), Counter()
+    if valid:
+        start, year_end = date(month.year, 1, 1), min(today, date(month.year, 12, 31))
+        active_days = set(student.activity_days.filter(day__range=(start, year_end)).values_list("day", flat=True))
+        visits = student.content_visits.filter(day__range=(start, year_end)).order_by().values("day", "kind").annotate(n=Sum("views"))
+        for row in visits:
+            day = row["day"]
+            clicks_by_day[day] += row["n"]
+            if month <= day <= end:
+                kinds[row["kind"]] += row["n"]
+    days = {day for day in active_days if month <= day <= end}
     ratio = len(days)/end.day*100 if valid else 0
     rate = round(ratio, 1)
     label = "高活跃" if ratio >= 60 else "中等活跃" if ratio >= 30 else "低活跃" if days else "暂无活跃"
-    visits = student.content_visits.filter(day__gte=month, day__lte=end) if valid else student.content_visits.none()
-    kinds = dict(visits.order_by().values_list("kind").annotate(n=Sum("views")))
     calendar_days = [{"day": day, "active": date(month.year, month.month, day) in days,
         "future": day > end.day} for day in range(1, length+1)]
-    return {"activity_form": form, "student_activity": {"valid": valid, "month": month, "days": len(days),
-        "elapsed": end.day, "rate": rate, "label": label, "clicks": sum(kinds.values()),
-        "kinds": [{"label": text, "count": kinds.get(key, 0)} for key, text in ContentVisitDaily.Kind.choices],
-        "calendar": calendar_days, "offset": range(month.weekday())}}
+    return {"activity_form": form, "activity_years": range(today.year, 1899, -1), "activity_months": range(1, 13),
+        "activity_today": today, "student_activity": {"valid": valid, "month": month, "days": len(days),
+            "elapsed": end.day, "rate": rate, "label": label, "clicks": sum(kinds.values()),
+            "kinds": [{"label": text, "count": kinds[key]} for key, text in ContentVisitDaily.Kind.choices],
+            "calendar": calendar_days,
+            "heatmap": activity_heatmap(month.year, month.month, today, active_days, clicks_by_day) if valid else None}}

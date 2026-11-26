@@ -1,3 +1,4 @@
+import io
 from datetime import timedelta
 from pathlib import Path
 from django.conf import settings
@@ -9,6 +10,7 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.http import require_safe
+from openpyxl import Workbook
 from .forms import StudentRosterUploadForm
 from .models import StudentRosterBatch
 from .roster_imports import HEADERS, confirm_roster, parse_roster
@@ -37,8 +39,25 @@ def roster_upload(request, kind):
 def roster_template(request, kind):
     if kind not in HEADERS:
         raise Http404
-    file = Path(settings.BASE_DIR) / "portal" / "import_templates" / f"student-{kind}.xlsx"
-    return FileResponse(file.open("rb"), as_attachment=True, filename=f"student-{kind}-template.xlsx",
+    if kind == "archive":
+        book = Workbook()
+        sheet = book.active
+        sheet.title = "归档名单"
+        sheet.append(HEADERS[kind])
+        sheet.freeze_panes = "A2"
+        sheet.column_dimensions["A"].number_format = "@"
+        sheet.column_dimensions["A"].width = 24
+        sheet.column_dimensions["B"].width = 22
+        instructions = book.create_sheet("填写说明")
+        instructions.column_dimensions["A"].width = 72
+        instructions.append(["学号请用文本格式，保留前导零。姓名须与系统中的学生姓名一致。"])
+        instructions.append(["确认后将停用名单中的学生账号并保留历史记录。"])
+        file = io.BytesIO()
+        book.save(file)
+        file.seek(0)
+    else:
+        file = (Path(settings.BASE_DIR) / "portal" / "import_templates" / f"student-{kind}.xlsx").open("rb")
+    return FileResponse(file, as_attachment=True, filename=f"student-{kind}-template.xlsx",
         content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
@@ -57,7 +76,10 @@ def roster_preview(request, pk):
             except (IntegrityError, OperationalError):
                 messages.error(request, "数据正在被其他操作修改，本次未保存，请重新上传并核对。")
             else:
-                messages.success(request, f"已将{changed}名学生设为毕业，登录状态和业务记录保持不变。" if batch.kind == "graduate" else f"已保存{changed}条履职记录，当前职务按任职日期自动显示。")
+                results = {"graduate": f"已将{changed}名学生设为毕业，登录状态和业务记录保持不变。",
+                           "tenure": f"已保存{changed}条履职记录，当前职务按任职日期自动显示。",
+                           "archive": f"已归档并停用 {changed} 名学生的账号，历史记录已保留。"}
+                messages.success(request, results[batch.kind])
                 return redirect("account_list")
         elif action == "cancel":
             with transaction.atomic():

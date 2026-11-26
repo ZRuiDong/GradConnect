@@ -106,9 +106,9 @@ class PortalTests(TestCase):
         self.assertContains(self.client.get(reverse("policy_detail", args=[self.policy.pk])), "保密草稿")
 
     def test_policy_draft_and_old_file_hidden(self):
-        self.revision.attachment.save("policy.pdf", SimpleUploadedFile("policy.pdf", b"%PDF-1.4 test"))
+        self.revision.attachments.create(original_name="policy.pdf", file=SimpleUploadedFile("policy.pdf", b"%PDF-1.4 test"))
         draft = PolicyRevision.objects.create(policy=self.policy, number=2, title="草稿", body="正文")
-        draft.attachment.save("draft.pdf", SimpleUploadedFile("draft.pdf", b"%PDF-1.4 draft"))
+        draft.attachments.create(original_name="draft.pdf", file=SimpleUploadedFile("draft.pdf", b"%PDF-1.4 draft"))
         self.login_as()
         self.assertEqual(self.client.get(reverse("policy_file", args=[draft.pk])).status_code, 404)
         response = self.client.get(reverse("policy_file", args=[self.revision.pk]))
@@ -128,8 +128,35 @@ class PortalTests(TestCase):
         self.assertEqual(self.client.get(reverse("policy_file", args=[self.revision.pk])).status_code, 404)
 
     def test_policy_attachment_signature_checked(self):
-        form = PolicyForm(data={"title": "制度", "category": "other", "body": "正文"}, files={"attachment": SimpleUploadedFile("fake.pdf", b"<script>bad</script>")})
+        form = PolicyForm(data={"title": "制度", "category": "other", "body": "正文"}, files={"attachments": SimpleUploadedFile("fake.pdf", b"<script>bad</script>")})
         self.assertFalse(form.is_valid())
+
+    def test_policy_multiple_attachments_stay_with_their_own_revision(self):
+        old = self.revision.attachments.create(original_name="原制度.pdf", file=SimpleUploadedFile("old.pdf", b"%PDF-1.4 old"))
+        self.login_as(self.admin)
+        edit = reverse("policy_edit", args=[self.policy.pk])
+        data = {"title": "制度修订", "category": "other", "body": "", "attachments": [
+            SimpleUploadedFile("照片.png", b"\x89PNG\r\n\x1a\n test"), SimpleUploadedFile("补充说明.html", "<p>材料</p>".encode())]}
+        self.assertEqual(self.client.post(edit, data).status_code, 302)
+        draft = self.policy.revisions.get(is_draft=True)
+        inherited, image, html = draft.attachments.all()
+        self.assertEqual(inherited.file.name, old.file.name)
+        file_url = reverse("policy_attachment", args=[draft.pk, html.pk])
+        self.login_as()
+        self.assertEqual(self.client.get(file_url).status_code, 404)
+        self.assertEqual(self.client.get(reverse("policy_attachment", args=[self.revision.pk, html.pk])).status_code, 404)
+        self.login_as(self.admin)
+        invalid = self.client.post(edit, {"title": "制度修订", "category": "other", "remove_attachments": [old.pk]})
+        self.assertIn("remove_attachments", invalid.context["form"].errors)
+        self.assertEqual(self.client.post(edit, {"title": "制度修订", "category": "other", "remove_attachments": [inherited.pk]}).status_code, 302)
+        self.assertTrue(self.revision.attachments.filter(pk=old.pk).exists())
+        self.client.post(reverse("policy_action", args=[self.policy.pk, "publish"]))
+        self.login_as()
+        self.assertContains(self.client.get(reverse("policy_detail", args=[self.policy.pk])), image.original_name)
+        response = self.client.get(file_url)
+        self.assertEqual(response["Content-Type"], "application/octet-stream")
+        self.assertTrue(response["Content-Disposition"].startswith("attachment;"))
+        self.assertEqual(b"".join(response.streaming_content), "<p>材料</p>".encode())
 
     def test_leave_full_lifecycle_and_history(self):
         item = self.create_leave()
@@ -170,13 +197,17 @@ class PortalTests(TestCase):
         data = {"kind": "personal", "starts_at": "2026-11-20T10:00", "ends_at": "2026-11-20T09:00", "reason": "事由", "province": "浙江省", "city": "杭州市", "tutor_signature": "yes", "contact": "13800000000"}
         self.assertContains(self.client.post(reverse("leave_create"), data), "结束时间必须晚于开始时间")
         data["ends_at"] = "2026-11-21T10:00"
+        response = self.client.post(reverse("leave_create"), data)
+        self.assertEqual(response.context["form"].errors["attachments"], ["请假必须要上传请假单"])
+        self.assertFalse(Leave.objects.exists())
         data["attachments"] = SimpleUploadedFile("original.txt", b"original")
         self.client.post(reverse("leave_create"), data)
         original = Leave.objects.get()
         transition_leave(original.pk, self.admin, "reject", "请完善原因")
         resubmit_url = reverse("leave_create") + f"?from={original.pk}"
         del data["attachments"]
-        self.assertContains(self.client.post(resubmit_url, data), "请至少上传一份请假佐证材料")
+        response = self.client.post(resubmit_url, data)
+        self.assertEqual(response.context["form"].errors["attachments"], ["请假必须要上传请假单"])
         self.assertEqual(Leave.objects.count(), 1)
         data["attachments"] = SimpleUploadedFile("revised.txt", b"revised")
         self.client.post(resubmit_url, data)
@@ -369,7 +400,7 @@ class PortalTests(TestCase):
         self.assertContains(self.client.get(reverse("leave_detail", args=[item.pk])), "请在线下完成销假")
 
     def test_frame_protection_is_limited_to_pdf_endpoint(self):
-        self.revision.attachment.save("policy.pdf", SimpleUploadedFile("policy.pdf", b"%PDF-1.4 test"))
+        self.revision.attachments.create(original_name="policy.pdf", file=SimpleUploadedFile("policy.pdf", b"%PDF-1.4 test"))
         self.login_as()
         response = self.client.get(reverse("policy_file", args=[self.revision.pk]))
         self.assertEqual(response["X-Frame-Options"], "SAMEORIGIN")
