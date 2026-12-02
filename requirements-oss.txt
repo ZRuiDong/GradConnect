@@ -1,0 +1,23 @@
+# Optional, for ECS deployments using OSS_MEDIA_BUCKET.
+aiofiles==24.1.0
+aiohappyeyeballs==2.7.1
+aiohttp==3.14.5
+aiosignal==1.4.0
+alibabacloud-credentials==1.0.12
+alibabacloud-credentials-api==1.0.1
+alibabacloud-oss-v2==1.4.1
+alibabacloud-tea==0.4.3
+APScheduler==3.11.3
+attrs==26.1.0
+certifi==2026.11.20
+charset-normalizer==3.5.3
+crcmod-plus==2.3.6
+frozenlist==1.8.0
+idna==3.20
+multidict==7.2.1
+propcache==0.5.4
+pycryptodome==4.7.0
+requests==2.34.2
+tzlocal==5.4.5
+urllib3==2.8.0
+yarl==1.25.1

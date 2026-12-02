@@ -56,6 +56,17 @@ STORAGES = {
     "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage" if DEBUG
                     else "django.contrib.staticfiles.storage.ManifestStaticFilesStorage"},
 }
+OSS_MEDIA_BUCKET = os.environ.get("OSS_MEDIA_BUCKET", "").strip()
+if OSS_MEDIA_BUCKET:
+    STORAGES["default"] = {
+        "BACKEND": "gradconnect.oss_storage.OSSMediaStorage",
+        "OPTIONS": {
+            "bucket": OSS_MEDIA_BUCKET,
+            "region": os.environ.get("OSS_MEDIA_REGION", "").strip(),
+            "role_name": os.environ.get("OSS_MEDIA_ROLE_NAME", "").strip(),
+            "video_host": os.environ.get("OSS_VIDEO_HOST", "").strip(),
+        },
+    }
 MEDIA_ROOT = Path(os.environ.get("MEDIA_ROOT", BASE_DIR / "media"))
 # 不注册 MEDIA_URL 路由：所有附件必须通过鉴权视图访问。
 MEDIA_URL = "/private-media/"

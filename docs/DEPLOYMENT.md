@@ -65,7 +65,7 @@ set +a
 4. 将 DNS 解析到服务器，通过受信任的证书服务配置 HTTPS。例如在安装 Certbot 的服务器上执行 `sudo certbot --nginx -d 你的域名`，并验证自动续期。
 5. 对外开放 HTTPS（以及签发/续期证书所需的 HTTP），应用 8000 端口和数据库端口仅允许本机访问。
 
-生产中 `USE_X_ACCEL_REDIRECT=1`，Django 先校验登录、数据归属和发布状态，再由 Nginx 内部传送文件，支持视频 Range 请求。`/_protected/` 的 `internal` 必须保留，不能将 `media/` 配成公共静态目录。Nginx 必须覆盖 `X-Forwarded-Proto`，应用仅接受本机代理。
+使用本地存储时，生产环境设置 `USE_X_ACCEL_REDIRECT=1`。Django 先校验登录、数据归属和发布状态，再由 Nginx 内部传送文件，支持视频 Range 请求。`/_protected/` 的 `internal` 必须保留，媒体应经授权后访问。Nginx 必须覆盖 `X-Forwarded-Proto`，应用仅接受本机代理。
 
 Nginx 的普通入口请求体上限为 32 MB，学生账号导入为 6 MB，视频上传为 512 MB。通知、规章制度、指南的新增与编辑，日常请假、实习、租房的提交与重新提交，以及发起和回复咨询的入口均为 256 MB。应用将每条内容、申请或消息的附件限制为 10 份、每份最多 20 MB。
 
@@ -81,11 +81,54 @@ Nginx 的普通入口请求体上限为 32 MB，学生账号导入为 6 MB，视
 
 ### 附件、视频与带宽
 
-**当前版本可直接部署的方案是本地私有媒体目录。** 将 `/srv/gradconnect/media` 放在持久化数据盘，应用升级时保留该目录，数据库备份与文件备份同步管理。数据库记录文件引用，文件实体在媒体目录；`staticfiles` 是可重新生成的界面资源，不是上传文件。对 1500 人的信息服务，先按实际文件规模使用此方案即可。
+默认使用本地私有媒体目录。使用本地存储时，将 `/srv/gradconnect/media` 放在持久化数据盘，应用升级时保留该目录。数据库记录文件引用，`staticfiles` 是可重新生成的界面资源。
 
 若视频较多、多人同时播放，建议后续接入 OSS 等对象存储，将视频流量与应用服务器分开。例：20 人同时播放、每路码率 2 Mbps，仅视频就需约 40 Mbps，尚未计入其他流量和余量；低带宽云主机可能先遇到视频瓶颈。按实际码率、观看并发和流量预算选择带宽，不能从账号数推导。
 
-当前文件鉴权、Range 与备份实现基于本地文件系统，**尚未实现 OSS 适配，不能只改配置就切换**。接入时应采用私有 Bucket，登录及发布/归属权限核验后签发短期访问地址，并调整上传、下载、视频 Range、撤下内容后的访问期限、历史文件迁移和备份。阿里云的权限机制见 [OSS 官方访问授权说明](https://www.alibabacloud.com/help/en/oss/user-guide/authentication)。不要使用公开 Bucket 暴露咨询或申请附件。
+#### 使用私有 OSS 存储
+
+1. 在与 ECS 相同的地域创建标准存储 Bucket。将读写权限设为私有，并启用阻止公共访问。将 RAM 角色授予运行应用的 ECS，允许对该 Bucket 执行 `oss:ListObjects`（列举范围可限制为 `media/`），允许对 `media/*` 执行 `oss:GetObject`、`oss:PutObject` 和 `oss:DeleteObject`。删除权限用于数据库事务失败时清理本次上传的文件。凭证由 ECS 元数据加固模式（IMDSv2）取得。 [ECS RAM 角色](https://help.aliyun.com/zh/ecs/user-guide/attach-an-instance-ram-role-to-an-ecs-instance) · [OSS 权限策略](https://help.aliyun.com/zh/oss/user-guide/access-control-base-on-ram-policy)
+
+   在 RAM 自定义权限策略中可以使用下面的配置。将两处 `gradconnect-media-example` 替换为实际 Bucket 名称。
+
+   ```json
+   {
+     "Version": "1",
+     "Statement": [
+       {
+         "Effect": "Allow",
+         "Action": "oss:ListObjects",
+         "Resource": "acs:oss:*:*:gradconnect-media-example",
+         "Condition": {"StringLike": {"oss:Prefix": "media/*"}}
+       },
+       {
+         "Effect": "Allow",
+         "Action": ["oss:GetObject", "oss:PutObject", "oss:DeleteObject"],
+         "Resource": "acs:oss:*:*:gradconnect-media-example/media/*"
+       }
+     ]
+   }
+   ```
+
+2. 在项目目录安装 OSS 依赖。
+
+   ```sh
+   .venv/bin/python -m pip install -r requirements-oss.txt
+   ```
+
+   在 `.env` 填写实际配置。
+
+   ```dotenv
+   OSS_MEDIA_BUCKET=gradconnect-media-example
+   OSS_MEDIA_REGION=cn-hangzhou
+   OSS_MEDIA_ROLE_NAME=GradConnectOssMedia
+   ```
+
+   `OSS_MEDIA_BUCKET` 非空时启用 OSS，服务器端通过同地域内网访问。`OSS_MEDIA_ROLE_NAME` 可填 ECS 已绑定的角色名称，留空时由凭证库查询绑定角色。固定使用 `media/` 作为对象前缀。全新数据库可以直接使用空 Bucket。若保留旧数据库，切换前先把旧 `MEDIA_ROOT` 中的文件复制到 `oss://实际Bucket/media/`，保持相对路径和文件名；暂停上传后再做一次增量复制和验证。例如数据库中的 `video/abc.mp4` 对应对象 `media/video/abc.mp4`。
+
+3. 重启 `gradconnect`，登录测试附件上传、下载和预览，测试无权的学生访问他人附件时被拒绝，再测试视频播放、拖动进度和备份。OSS 模式下默认通过原页面鉴权，由应用经 ECS 转发 OSS 数据，支持视频 Range，公网传输仍使用 ECS 带宽。保留本地数据及备份，便于验收和回滚。切回本地前须同步切换后新增的 OSS 文件。systemd 服务配置引用 `/srv/gradconnect/media`，可以在专用 OSS 部署中保留这个空目录。
+
+4. 如已为 Bucket 绑定可公开解析且启用 HTTPS 的自定义域名，可选填 `OSS_VIDEO_HOST=media.example.edu`。学习视频请求鉴权后会收到有效期 5 分钟的 OSS 签名链接。视频删除后网站停止签发新链接，已签发链接在过期前可能继续有效。申请、咨询等附件始终经过应用鉴权并由 ECS 转发。 [绑定 OSS 自定义域名](https://help.aliyun.com/zh/oss/user-guide/access-buckets-via-custom-domain-names) · [OSS 预签名 URL](https://help.aliyun.com/zh/oss/user-guide/how-to-obtain-the-url-of-a-single-object-or-the-urls-of-multiple-objects)
 
 ## 4. 备份、清理、日志
 
@@ -101,9 +144,9 @@ sudo journalctl -u gradconnect --since today
 
 默认北京时间 03:00 备份、04:00 清理过期会话、旧限流记录及超过一天的未确认导入预览（打卡、学生账号、毕业名单和履职名单）。`backup_data` 通过环境向 `pg_dump` 传递凭据，不将数据库密码放入进程命令行。备份包含个人信息，必须限制访问并同步到服务器之外；按实际数据规模设置保留策略。
 
-目前每次备份都包含完整数据库与整个媒体目录，不是增量备份，也不会自动删除旧备份。可先采用“每日 7 份、每周 4 份”的异地留存目标，由运维任务在确认新备份和异地复制成功后清理过期副本；本地保留量需结合视频体积与磁盘空间确定。记录备份成功时间、大小和恢复演练结果，不能只确认定时器已启用。建议在低峰备份，并在首次上线与重大升级后至少各完成一次隔离恢复演练。
+每次备份包含完整数据库和当前媒体存储中的全部文件。使用 OSS 时，程序从 `media/` 逐个读取对象并写入同样的归档结构，备份包仍写入本地 `backups/`，需预留空间。备份不会自动删除旧包。可先采用“每日 7 份、每周 4 份”的异地留存目标，由运维任务在确认新备份和异地复制成功后清理过期副本。记录备份成功时间、大小和恢复演练结果。建议在低峰备份，并在首次上线与重大升级后至少各完成一次隔离恢复演练。
 
-恢复演练应在隔离的新数据库和新媒体目录进行：解压备份，用 `pg_restore --no-owner --no-acl` 导入 `database.dump` 到新建数据库，将 `media/` 放入演练媒体目录，设置正确权限，然后使用该数据库启动应用并核对记录及附件。SQLite 本地备份使用 `database.sqlite3`。不要未经核对就覆盖正在运行的数据。
+恢复演练应在隔离的新数据库和新媒体存储进行。解压备份，用 `pg_restore --no-owner --no-acl` 导入 `database.dump`。本地模式将媒体放入演练环境的 `MEDIA_ROOT`，OSS 模式把解压后的 `media/` 内容上传到演练 Bucket 的 `media/` 前缀。启动应用并核对记录和附件。SQLite 本地备份使用 `database.sqlite3`。
 
 配置外部监测定期访问 `https://你的域名/health/`，预期返回 `{"status":"ok"}`；同时监测磁盘、数据库连接、错误日志和备份任务失败。单台机器故障会影响服务，本方案不提供跨服务器自动容灾。
 

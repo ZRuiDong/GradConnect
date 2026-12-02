@@ -6,8 +6,11 @@ import tarfile
 import tempfile
 from pathlib import Path
 from django.conf import settings
+from django.core.files.storage import default_storage
 from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
+
+from gradconnect.oss_storage import OSSMediaStorage
 
 
 class Command(BaseCommand):
@@ -47,7 +50,9 @@ class Command(BaseCommand):
                 with tarfile.open(target, "w:gz") as archive:
                     for file in work.iterdir():
                         archive.add(file, arcname=file.name)
-                    if settings.MEDIA_ROOT.exists():
+                    if isinstance(default_storage, OSSMediaStorage):
+                        default_storage.backup_to(archive)
+                    elif settings.MEDIA_ROOT.exists():
                         archive.add(settings.MEDIA_ROOT, arcname="media")
             self.stdout.write(self.style.SUCCESS(f"备份完成：{target}"))
         except Exception:
