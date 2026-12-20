@@ -32,7 +32,7 @@ document.querySelectorAll('[data-password-form]').forEach(form => {
   const minimum = Number(checklist.dataset.minLength);
   const checks = new Map(Array.from(checklist.querySelectorAll('[data-password-check]'),
     row => [row.dataset.passwordCheck, row]));
-  const remoteChecks = ['password_entirely_numeric', 'password_too_common', 'password_too_similar'];
+  const remoteChecks = ['password_too_few_character_types', 'password_entirely_numeric', 'password_too_common', 'password_too_similar'];
   const labels = {empty: '待输入', pending: '检查中', pass: '已满足', fail: '未满足', deferred: '保存时检查'};
   let timer;
   let controller;

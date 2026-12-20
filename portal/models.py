@@ -3,7 +3,8 @@ from uuid import uuid4
 from datetime import date, timedelta
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.contrib.auth.models import AbstractUser
+from django.contrib.auth.models import AbstractUser, UserManager
+from django.contrib.auth.password_validation import validate_password
 from django.db import models
 from django.db.models import Q
 from django.utils import timezone
@@ -24,7 +25,20 @@ def leave_attachment_upload(instance, filename):
     return opaque_upload(instance, filename)
 
 
+class AccountManager(UserManager):
+    def create_superuser(self, username, email=None, password=None, **extra_fields):
+        if password is not None:
+            account = self.model(
+                username=self.model.normalize_username(username),
+                email=self.normalize_email(email),
+                **extra_fields,
+            )
+            validate_password(password, account)
+        return super().create_superuser(username, email, password, **extra_fields)
+
+
 class User(AbstractUser):
+    objects = AccountManager()
     REQUIRED_STUDENT_FIELDS = ("username", "full_name", "id_number", "enrollment_status")
 
     class EnrollmentStatus(models.TextChoices):
@@ -550,12 +564,14 @@ class AttendanceBatch(models.Model):
 
 
 class StudentImportBatch(models.Model):
+    CURRENT_FORMAT_VERSION = 4
+
     class Mode(models.TextChoices):
         CREATE = "create", "新增学生"
         UPDATE = "update", "更新已有学生资料"
         MERGE = "merge", "批量导入 / 修改"
 
-    format_version = models.PositiveSmallIntegerField(default=3)
+    format_version = models.PositiveSmallIntegerField(default=CURRENT_FORMAT_VERSION)
     mode = models.CharField(max_length=10, choices=Mode, default=Mode.CREATE)
     uploaded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
     row_count = models.PositiveIntegerField()
@@ -567,6 +583,15 @@ class StudentImportBatch(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+
+    @property
+    def has_supported_format(self):
+        if self.format_version == self.CURRENT_FORMAT_VERSION:
+            return True
+        return self.format_version == 3 and (
+            self.mode == self.Mode.UPDATE
+            or self.mode == self.Mode.MERGE and all("student_id" in row for row in self.payload)
+        )
 
 
 class StudentRosterBatch(models.Model):

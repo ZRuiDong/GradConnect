@@ -41,6 +41,8 @@ class OwnPasswordChangeForm(PasswordChangeForm):
             for error in exc.error_list:
                 if error.code == "password_too_short":
                     message = f"新密码至少需要 {error.params['min_length']} 个字符。"
+                elif error.code == "password_too_few_character_types":
+                    message = error.message
                 else:
                     message = {
                         "password_too_similar": "新密码与账号资料太相似，请换一个。",

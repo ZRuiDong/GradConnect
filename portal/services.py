@@ -284,8 +284,8 @@ def confirm_student_accounts(batch_id, actor):
                 raise ValidationError("预览已取消或被清理，请重新上传并核对。") from None
             if batch.is_confirmed:
                 raise ValidationError("该批次已经导入，请勿重复确认。")
-            if batch.format_version != 3:
-                raise ValidationError("这是旧版账号导入预览，请使用新的学生信息模板重新上传。")
+            if not batch.has_supported_format:
+                raise ValidationError("这是旧版账号导入预览，请重新上传并按当前密码规则校验。")
             if batch.created_at < timezone.now() - timedelta(days=1):
                 raise ValidationError("导入预览已超过一天，请重新上传。")
             if not batch.payload or len(batch.payload) != batch.row_count or batch.row_count > STUDENT_IMPORT_MAX_ROWS:

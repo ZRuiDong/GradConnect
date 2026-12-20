@@ -124,7 +124,7 @@ class DetailedReportTests(TestCase):
 class SuperAdminTests(TestCase):
     @classmethod
     def setUpTestData(cls):
-        cls.root = User.objects.create_superuser(username='root-only', full_name='超级管理员', password='RootOnly!2026')
+        cls.root = User.objects.create_superuser(username='root-only', full_name='超级管理员', password='Test!SilverMaple2026')
         cls.manager = User.objects.create_user(username='normal-manager', full_name='普通管理员', is_staff=True, password='Manager!2026')
         cls.student = User.objects.create_user(username='normal-student')
 

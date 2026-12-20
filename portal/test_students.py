@@ -217,6 +217,7 @@ class StudentInformationTests(TestCase):
         preview = self.client.get(reverse("account_preview", args=[batch.pk]))
         self.assertContains(preview, "预备党员")
         self.assertNotContains(preview, "11000019900101000X")
+        self.assertContains(preview, 'value="confirm"')
         confirm_student_accounts(batch.pk, self.admin)
         item = User.objects.get(username="new-import")
         self.assertTrue(item.profile_complete)
@@ -227,6 +228,20 @@ class StudentInformationTests(TestCase):
         self.assertContains(self.client.get(reverse("account_preview", args=[batch.pk])), "旧版预览")
         with self.assertRaisesMessage(ValidationError, "旧版账号导入预览"):
             confirm_student_accounts(batch.pk, self.admin)
+
+    def test_old_password_policy_preview_requires_reupload_to_create_accounts(self):
+        new_upload = self.update_upload(usernames=["new-preview"], password="QmRpx483")
+        batch = StudentImportBatch.objects.create(uploaded_by=self.admin, format_version=3, mode="merge",
+            row_count=1, payload=parse_student_accounts(new_upload, "merge"))
+        self.assertNotContains(self.client.get(reverse("account_preview", args=[batch.pk])), 'value="confirm"')
+        with self.assertRaisesMessage(ValidationError, "旧版账号导入预览"):
+            confirm_student_accounts(batch.pk, self.admin)
+        self.assertFalse(User.objects.filter(username="new-preview").exists())
+
+        update = StudentImportBatch.objects.create(uploaded_by=self.admin, format_version=3, mode="merge",
+            row_count=1, payload=parse_student_accounts(self.update_upload(), "merge"))
+        self.assertContains(self.client.get(reverse("account_preview", args=[update.pk])), 'value="confirm"')
+        confirm_student_accounts(update.pk, self.admin)
 
     def update_upload(self, usernames=None, **extra):
         output = io.StringIO(newline="")

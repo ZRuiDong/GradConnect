@@ -3,6 +3,8 @@ import tempfile
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
+from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, connection, transaction
@@ -206,9 +208,10 @@ class PriorityFeatureTests(TestCase):
         self.require_password()
         cases = [
             (TEMP, TEMP, TEMP, '新密码不能与当前密码相同'),
-            (TEMP, '123', '123', '新密码至少需要 10 个字符'),
+            (TEMP, '123', '123', '新密码至少需要 8 个字符'),
             (TEMP, '1234567890', '1234567890', '这个密码过于常用'),
             (TEMP, '1234567890', '1234567890', '新密码不能只包含数字'),
+            (TEMP, 'FernsXyz', 'FernsXyz', '特殊字符中的至少三类'),
             (TEMP, self.student.username, self.student.username, '新密码与账号资料太相似'),
             ('wrong', PERSONAL, PERSONAL, '旧密码不正确'),
             (TEMP, PERSONAL, 'mismatch', '两次输入的新密码不一致'),
@@ -253,13 +256,34 @@ class PriorityFeatureTests(TestCase):
         self.assertEqual(strict.post(url, {'candidate': PERSONAL}).status_code, 403)
         weak = self.client.post(url, {'candidate': '1234567890'})
         self.assertEqual(weak['Cache-Control'], 'private, no-store')
-        self.assertEqual(set(weak.json()['failed']), {'password_too_common', 'password_entirely_numeric'})
+        self.assertEqual(set(weak.json()['failed']), {
+            'password_too_common', 'password_entirely_numeric', 'password_too_few_character_types',
+        })
         self.assertNotContains(weak, '1234567890')
         self.assertIn('password_too_similar', self.client.post(url, {'candidate': self.student.username}).json()['failed'])
         self.assertEqual(self.client.post(url, {'candidate': PERSONAL}).json(), {'failed': []})
         self.student.refresh_from_db()
         self.assertTrue(self.student.password_change_required)
         self.assertTrue(self.student.check_password(TEMP))
+
+    def test_password_rules_accept_all_three_class_combinations_at_eight_characters(self):
+        url = reverse('password_rules')
+        for candidate in ['QmRpx483', 'QmRpx!?_', 'qmrpx48!', 'QMRPX48!']:
+            with self.subTest(candidate=candidate):
+                self.assertEqual(self.client.post(url, {'candidate': candidate}).json(), {'failed': []})
+        self.assertEqual(self.client.post(url, {'candidate': 'QmRpx48'}).json(), {'failed': ['password_too_short']})
+        self.assertEqual(self.client.post(url, {'candidate': 'QmRpx Zz'}).json(),
+                         {'failed': ['password_too_few_character_types']})
+
+    def test_noninteractive_superuser_creation_enforces_password_policy(self):
+        options = {'interactive': False, 'username': 'new-root', 'email': 'root@example.invalid', 'stdout': io.StringIO()}
+        with patch.dict('os.environ', {'DJANGO_SUPERUSER_PASSWORD': 'FernsXyz'}):
+            with self.assertRaisesMessage(CommandError, '特殊字符中的至少三类'):
+                call_command('createsuperuser', **options)
+        self.assertFalse(User.objects.filter(username='new-root').exists())
+        with patch.dict('os.environ', {'DJANGO_SUPERUSER_PASSWORD': 'QmRpx483'}):
+            call_command('createsuperuser', **options)
+        self.assertTrue(User.objects.get(username='new-root', is_superuser=True).password_change_required)
 
     def test_password_change_requires_old_password_csrf_and_rolls_back_on_audit_failure(self):
         self.require_password()
@@ -288,7 +312,6 @@ class PriorityFeatureTests(TestCase):
         self.assertTrue(self.student.check_password(PERSONAL))
 
     def test_command_line_reset_also_requires_change(self):
-        from django.core.management import call_command
         with patch('django.contrib.auth.management.commands.changepassword.Command._get_pass', return_value=PERSONAL):
             call_command('changepassword', self.student.username, stdout=io.StringIO())
         self.student.refresh_from_db(); self.assertTrue(self.student.password_change_required)
