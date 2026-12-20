@@ -13,6 +13,12 @@ from django.utils import timezone
 from gradconnect.oss_storage import OSSMediaStorage
 
 
+def skip_filesystem_recovery_dir(member):
+    if member.isdir() and member.name == "media/lost+found":
+        return None
+    return member
+
+
 class Command(BaseCommand):
     help = "备份数据库与上传文件，生成仅当前用户可读的 tar.gz。"
 
@@ -53,7 +59,9 @@ class Command(BaseCommand):
                     if isinstance(default_storage, OSSMediaStorage):
                         default_storage.backup_to(archive)
                     elif settings.MEDIA_ROOT.exists():
-                        archive.add(settings.MEDIA_ROOT, arcname="media")
+                        # A mounted ext filesystem can contain a root-owned recovery directory.
+                        media_filter = skip_filesystem_recovery_dir if settings.MEDIA_ROOT.is_mount() else None
+                        archive.add(settings.MEDIA_ROOT, arcname="media", filter=media_filter)
             self.stdout.write(self.style.SUCCESS(f"备份完成：{target}"))
         except Exception:
             if target:

@@ -1,4 +1,6 @@
 import io
+import os
+import tarfile
 import tempfile
 from datetime import date
 from pathlib import Path
@@ -174,3 +176,36 @@ class DatabaseDeploymentConfigTests(SimpleTestCase):
             with patch('portal.management.commands.backup_data.settings', settings), patch('portal.management.commands.backup_data.shutil.which', return_value='/test/pg_dump'), patch('portal.management.commands.backup_data.subprocess.run', side_effect=dump):
                 Command(stdout=io.StringIO()).handle(destination=str(root/'backups'))
             self.assertEqual(len(list((root/'backups').glob('*.tar.gz'))), 1)
+
+    def test_backup_skips_mount_root_recovery_directory_and_keeps_attachments(self):
+        from portal.management.commands.backup_data import Command
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            media = root / 'media'
+            recovery = media / 'lost+found'
+            recovery.mkdir(parents=True)
+            attachment = media / 'attachments' / 'lost+found' / 'example.txt'
+            attachment.parent.mkdir(parents=True)
+            attachment.write_bytes(b'attachment')
+            settings = SimpleNamespace(MEDIA_ROOT=media, DATABASES={
+                'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': root / 'site.sqlite3'},
+            })
+            original_listdir = os.listdir
+
+            def guarded_listdir(path):
+                if path == str(recovery):
+                    raise PermissionError(path)
+                return original_listdir(path)
+
+            with (patch('portal.management.commands.backup_data.settings', settings),
+                  patch.object(Path, 'is_mount', return_value=True),
+                  patch('tarfile.os.listdir', side_effect=guarded_listdir)):
+                Command(stdout=io.StringIO()).handle(destination=str(root / 'backups'))
+
+            with tarfile.open(next((root / 'backups').glob('*.tar.gz'))) as archive:
+                self.assertIn('database.sqlite3', archive.getnames())
+                self.assertNotIn('media/lost+found', archive.getnames())
+                name = 'media/attachments/lost+found/example.txt'
+                with archive.extractfile(name) as stored_attachment:
+                    self.assertEqual(stored_attachment.read(), b'attachment')
